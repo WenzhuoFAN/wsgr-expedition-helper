@@ -1,0 +1,19 @@
+# 个人配置，可能含有 Bark / Webhook 地址；样例见 config.example.json
+/config*.json*
+!/config.example.json
+/.config*
+
+# 运行日志、收益统计、截图和导出的收益表
+/logs/
+/tmp/
+/远征收益-*.csv
+
+# 自己放的应用图标
+/assets/
+
+# 运行环境和打包结果
+/.venv/
+/dist/
+__pycache__/
+*.pyc
+.DS_Store

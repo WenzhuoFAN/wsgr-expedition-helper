@@ -1,0 +1,6 @@
+opencv-python-headless
+numpy
+pyobjc-framework-Quartz
+pyobjc-framework-Vision
+pyobjc-framework-Cocoa
+pyobjc-framework-ApplicationServices

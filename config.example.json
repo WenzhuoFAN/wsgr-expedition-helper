@@ -1,0 +1,14 @@
+{
+  "expeditions": [
+    {"chapter": "第八章", "name": "特遣舰队巡航", "fleet": 5, "enabled": true},
+    {"chapter": "第五章", "name": "航空援护", "fleet": 6, "enabled": true},
+    {"chapter": "第四章", "name": "突破封锁线", "fleet": 7, "enabled": true},
+    {"chapter": "第二章", "name": "护航任务", "fleet": 8, "enabled": true}
+  ],
+  "schedule": {"mode": "always"},
+  "collect_delay_minutes": [2, 12],
+  "require_user_idle_seconds": 60,
+  "retention_hours": 24,
+  "menubar_countdown": false,
+  "notifications": {"macos_enabled": true, "webhook_url": ""}
+}

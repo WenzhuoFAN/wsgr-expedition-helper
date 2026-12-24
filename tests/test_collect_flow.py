@@ -1943,6 +1943,47 @@ class RoundTests(FlowTestBase):
     def status(self, name):
         return next(s for s in self.bot.status if s["name"] == name)
 
+    def test_returned_fleet_is_collected_before_looking_at_the_others(self):
+        """眼前这一章的舰队还在外面，另一章的回港了：先去收取并续派，再回来看这一支。"""
+        self.bot._set_status(self.exp_all["护航任务"], "running", due_at=time.time() + 7199)
+        self.bot._set_status(self.exp_all["突破封锁线"], "running", due_at=time.time() - 200)
+        self.ctl.script(EXP_RUNNING + [self.CH4_LISTED], CH4_DONE, RESULT_CH4, CONTINUE_DIALOG_CH4, CH4_RUNNING, EXP_RUNNING)
+        self.assertAlmostEqual(self.bot._round(), 7199, delta=1)
+        self.assertEqual(self.click_texts(), ["第四章", "收获奖励", "点击继续.", "确认", "第二章"])
+        self.assertEqual([s["state"] for s in self.bot.status[:2]], ["running", "running"])
+
+    def test_chapters_with_returned_fleets_come_first(self):
+        """已回港的最先，说不准的其次，确定还在外面的最后；一样急的先看眼前这一章，再按设置里的顺序。"""
+        def listing(selected, red_dot=""):
+            names = [f"第{n}章" for n in "二三四五六七八"]
+            middle = names.index(selected)
+            return chapter_screen([(f"• {name}" if name == red_dot else name, 165 if name == selected else 202,
+                                    910 + 140 * (i - middle)) for i, name in enumerate(names)])
+
+        out, back, unsure = 3600, -5, None
+        for case, screen, due, expected in (  # due：第二、四、八章的舰队几秒后回港
+                ("都在外面", listing("第二章"), (out, out, out), "二四八"), ("排在最后的回港了", listing("第二章"), (out, out, back), "八二四"),
+                ("说不准的排在确定没回来的前面", listing("第二章"), (out, unsure, out), "四二八"),
+                ("说不准的排在回港的后面", listing("第二章"), (unsure, out, back), "八二四"),
+                ("刚启动，先看眼前的", listing("第四章"), (unsure, unsure, unsure), "四二八"),
+                ("刚启动，但看得到红点", listing("第二章", "第四章"), (unsure, unsure, unsure), "四二八"),
+                ("收着一支时另一支也回来了", listing("第二章"), (out, back, 20), "四八二")):
+            with self.subTest(case=case):
+                now, seen = [1000.0], []
+
+                def visit(chapter):
+                    seen.append(chapter[1])
+                    now[0] += 30  # 收取并续派要这么久
+
+                self.bot.exps = list(self.exp_all.values())
+                for exp, seconds in zip(self.bot.exps, due):
+                    self.bot._set_status(exp, None, due_at=None if seconds is None else now[0] + seconds)
+                self.ctl.set_screen(screen)
+                self.bot.select_chapter = visit
+                with mock.patch.object(bot_mod.time, "time", lambda: now[0]):
+                    self.bot._round()
+                self.assertEqual("".join(seen), expected)
+
     def test_fleet_that_cannot_leave_does_not_hold_up_the_others(self):
         idle = EXP_IDLE + [self.CH4_LISTED]
         for case, prepare, reason in (("还在执行别的远征", [self.BUSY], "别的远征"),
@@ -2040,6 +2081,7 @@ class RoundTests(FlowTestBase):
     def test_other_trouble_with_a_button_still_ends_the_round(self):
         for why, trouble in (("章节", "occluded"), ("收取", "disconnected"), ("收取", "unknown_screen")):
             with self.subTest(why=why, trouble=trouble):
+                self.bot._set_status(self.exp, None)
                 self.ctl = self.bot.ctl = FakeController(shots_dir=Path(self._tmp.name) / "shots")
                 self.ctl.before_tap = lambda text: self.stop_at(text, why, trouble)
                 self.ctl.script((EXP_RUNNING if why == "章节" else EXP_DONE) + [self.CH4_LISTED])
@@ -2147,7 +2189,7 @@ class RoundTests(FlowTestBase):
     def test_the_other_mission_of_the_chapter_is_still_handled_after_a_failed_dispatch(self):
         """退回来时列表停在了别的章节：先切回去，再处理同一章的下一支舰队。"""
         self.bot.exps = [self.exp, bot_mod.Expedition("第二章", "远航训练", 6)]
-        self.bot.status.append({"chapter": "第二章", "name": "远航训练", "fleet": 6})
+        self.bot.status.append({"chapter": "第二章", "name": "远航训练", "fleet": 6, "due_at": None})
         self.ctl.script(EXP_IDLE, self.BUSY, CH4_RUNNING, self.TRAINING_OUT)
         self.assertEqual(self.bot._round(), bot_mod.NEEDS_USER_RETRY_SECONDS)
         self.assertEqual((self.status("护航任务")["state"], self.status("远航训练")["state"]), ("stuck", "running"))
@@ -2210,6 +2252,7 @@ class RoundTests(FlowTestBase):
 
     def test_row_that_disappears_is_looked_for_again_soon(self):
         self.bot.exps = [self.exp]
+        self.ctl.set_screen(EXP_DONE)
         self.bot.goto_expedition = self.bot.collect = lambda *_: None
         self.bot.select_chapter = lambda chapter: True
         self.bot.current_row = mock.Mock(side_effect=[self.done_row(EXP_DONE), None, None])

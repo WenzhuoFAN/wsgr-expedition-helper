@@ -1296,6 +1296,21 @@ class ExpeditionBot:
         return fleet
 
     # ---------- 一轮 ----------
+    def _next_chapter(self, chapters: list[str]) -> str:
+        """接下来看哪一章：有舰队回港的最先，说不准的其次，确定还在外面的最后；一样急的先看眼前这一章，少切一次。
+
+        倒计时走完了，或者章节旁有红点（认出来的字前面多一个符号），就是有舰队回港。
+        """
+        now, listed = time.time(), self.ctl.screen.chapters
+
+        def order(chapter: str):
+            due = [s["due_at"] for s in self.status if s["chapter"] == chapter]
+            red_dot = chapter in listed and not norm(listed[chapter].text).startswith("第")
+            returned = red_dot or any(at is not None and at <= now for at in due)
+            return 0 if returned else 1 if None in due else 2, not self._is_chapter_selected(chapter, [])
+
+        return min(chapters, key=order)
+
     def run_once(self) -> int | None:
         """处理全部目标远征。返回距离下次需要处理的秒数；None 表示未知。"""
         c = self.ctl
@@ -1328,7 +1343,10 @@ class ExpeditionBot:
         self.goto_expedition()
         due: list[int] = []
         self.unresolved = 0
-        for ch in dict.fromkeys(e.chapter for e in self.exps):
+        chapters = list(dict.fromkeys(e.chapter for e in self.exps))
+        while chapters:
+            ch = self._next_chapter(chapters)  # 每看完一章重新挑：途中也会有舰队回港
+            chapters.remove(ch)
             if not self.select_chapter(ch):
                 # dry_run 下未实际切换章节，不把旧章节画面误解析为目标章
                 continue

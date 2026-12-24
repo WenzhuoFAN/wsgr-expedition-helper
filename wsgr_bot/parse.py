@@ -29,6 +29,8 @@ DANGER_WORDS = ("取消", "返航", "返回港口", "购买", "钻石", "花费"
 DANGER_DIALOG_WORDS = ("确定返回港口", "返航", "购买", "是否花费", "钻石")
 # 出现这些字说明账号被顶号、断线或网络异常弹窗盖住界面：不点，等用户重新登录
 DISCONNECT_DIALOG_WORDS = ("别的设备上登录", "其他设备登录", "异地登录", "重新登录", "连接已断开", "网络异常")
+# 断线后游戏自己在重连（「正在重新连接服务器」）：列表还看得见，但点什么都没反应
+RECONNECT_WORDS = ("重新连接",)
 # 真正可点击的收获按钮词（完整别名，不含「已完成」「远征完成」等状态文字）
 DEFAULT_DONE_WORDS = ("收获奖励", "收获", "领取")
 DONE_STATUS_WORDS = ("已完成", "远征完成")
@@ -275,7 +277,8 @@ class Row:
 
 @dataclass
 class Screen:
-    page: str  # expedition / prepare / result / continue_dialog / disconnected / home / sortie / danger / unknown
+    # expedition / prepare / result / continue_dialog / disconnected / reconnecting / home / sortie / danger / unknown
+    page: str
     chapters: dict = field(default_factory=dict)
 
 
@@ -311,7 +314,7 @@ def parse_timer(text: str) -> int | None:
 PAGE_NAMES = {
     "home": "港口", "sortie": "出征页", "expedition": "远征页", "prepare": "远征准备页", "result": "远征结算画面",
     "continue_dialog": "「继续远征」弹窗", "own_settlement": "没走完的结算", "danger": "危险对话框",
-    "disconnected": "断线提示", "unknown": "认不出的画面",
+    "disconnected": "断线提示", "reconnecting": "正在重新连接", "unknown": "认不出的画面",
 }
 
 
@@ -323,6 +326,8 @@ def classify(boxes, width: float) -> Screen:
     # 1.5 顶号/断线弹窗（盖住背景列表，绝不继续操作）
     if any(any(w in t for w in DISCONNECT_DIALOG_WORDS) for t in texts):
         return Screen("disconnected")
+    if any(any(w in t for w in RECONNECT_WORDS) for t in texts):
+        return Screen("reconnecting")
     # 2. 继续远征弹窗优先于结算背景页
     if any(any(w in t for w in CONTINUE_DIALOG_WORDS) for t in texts):
         return Screen("continue_dialog")
@@ -397,6 +402,11 @@ def _effective_done_words(done_words) -> tuple[str, ...]:
     return tuple(out) or DEFAULT_DONE_WORDS
 
 
+def row_panel(name_box, width: float) -> tuple[float, float, float]:
+    """一行右侧的状态、倒计时和按钮在哪一块：左、上、下三条边。"""
+    return 0.68 * width, name_box.y - 0.02 * width, name_box.y + 0.1 * width
+
+
 def parse_rows(boxes, names: list[str], width: float,
                done_words=DEFAULT_DONE_WORDS) -> dict[str, Row]:
     rows: dict[str, Row] = {}
@@ -411,9 +421,9 @@ def parse_rows(boxes, names: list[str], width: float,
         # 实测行距约 0.111W，本行按钮在 nb.y+0.050W、奖励栏在 nb.y+0.058W；
         # 要求下一行标题至少在 nb.y+0.08W 以下，防止本行奖励文字误截断按钮。
         later = [t.y for t in titles if t.y > nb.y + 0.08 * width]
-        bottom = min([nb.y + 0.1 * width] + [y - 0.01 * width for y in later])
-        top = nb.y - 0.02 * width
-        panel = [b for b in boxes if top <= b.y <= bottom and b.x > 0.68 * width]
+        left, top, bottom = row_panel(nb, width)
+        bottom = min([bottom] + [y - 0.01 * width for y in later])
+        panel = [b for b in boxes if top <= b.y <= bottom and b.x > left]
         # 仅右侧下半区是真正可点击的按钮区（排除上方状态文字「已完成」和倒计时）
         btn_area = [b for b in panel if b.x > 0.80 * width and b.y > nb.y + 0.025 * width]
         row = Row(name, nb)

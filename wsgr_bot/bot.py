@@ -54,6 +54,7 @@ from .parse import (
     parse_rows,
     parse_timer,
     resolve_result_summary,
+    row_panel,
 )
 from .retention import DEFAULT_RETENTION_HOURS, parse_retention_hours, prune_shots
 from .stats import format_daily_summary
@@ -73,11 +74,14 @@ ANSWER_LOOKS = 10  # 点了「确认」「开始远征」之后最多看几次�
 CHAPTER_LOOKS = 4  # 点了章节之后最多看几次列表有没有切过去
 CHAPTER_TEXT_WIDTH = 0.055  # 实测：「第X章」这几个字占整图宽度的多少（远近不同，0.049～0.065）
 HOME_CORNER_WIDTH = 3150.0  # 认港口时把右下角放大到相当于整图这么宽
+ROW_ZOOM = 2.0  # 整图认不出一行的状态时，把这一行右侧放大这么多倍再认
 SECOND_LOOK_SECONDS = 0.8  # 偶尔有一帧认不出或认错（画面正在切换、漏字），隔这么久再看一眼才下结论
+RECONNECT_LOOKS = 8  # 游戏正在重新连接时最多再看几次，每次隔 1.5 秒；多半几秒就连上了
 NORMAL_PAGES = ("home", "sortie", "expedition", "prepare")
 # 界面、通知和日志里会原样显示
 DANGER_TEXT = "画面上有返航、购买一类的危险对话框，软件不会替你点，请到游戏里手动关闭。"
 DISCONNECTED_TEXT = "游戏提示账号已在其他设备登录或连接断开，等待重新登录后自动恢复。"
+RECONNECTING_TEXT = "游戏断线了，正在重新连接服务器，等待连上后自动恢复。一直连不上的话，请重新打开游戏。"
 LEFTOVER_TEXT = "游戏停在远征结算或「继续远征」画面，软件不会替你点。"
 _ROW_STATE_LABELS = {"running": "远征中", "done": "已回港，等待收取", "idle": "空闲，等待派遣", "unknown": "未识别"}
 _OUTCOME_LABELS = {
@@ -120,7 +124,7 @@ class PageChanged(SafetyStop):
 class TransientBlock(RuntimeError):
     """临时受阻（窗口被遮挡、游戏未运行、顶号断线、用户在其他界面等）：只读等待恢复，不计入连续失败。
 
-    reason：occluded / unknown_screen / disconnected / game_not_running / window_missing / wrong_fleet
+    reason：occluded / unknown_screen / disconnected / reconnecting / game_not_running / window_missing / wrong_fleet
     """
 
     def __init__(self, reason: str, message: str = ""):
@@ -315,6 +319,11 @@ class Controller:
         if self.screen.page == "unknown":
             time.sleep(SECOND_LOOK_SECONDS)
             self._look_once()
+        for _ in range(RECONNECT_LOOKS):
+            if self.screen.page != "reconnecting":
+                break
+            time.sleep(1.5)
+            self._look_once()
         if tag:
             self.save(tag)
         return self.screen
@@ -341,6 +350,9 @@ class Controller:
         if s.page == "disconnected":  # 点「确定」会顶掉用户在其他设备上的登录
             self.save("disconnected")
             raise TransientBlock("disconnected", f"{when}{DISCONNECTED_TEXT}")
+        if s.page == "reconnecting":
+            self.save("reconnecting")
+            raise TransientBlock("reconnecting", f"{when}{RECONNECTING_TEXT}")
         return s
 
     @property
@@ -512,6 +524,17 @@ class Controller:
             for b in recognize(enlarged)
         ]
         return find_result_continue(mapped, self.width)
+
+    def reread_row(self, name_box) -> list[TextBox]:
+        """把一行的右侧放大再认一次，返回换掉这一块之后的全部文字。
+
+        普通（非 Retina）屏幕上字小，整图会漏读按钮、认错倒计时；画面不变，重看多少次都一样。
+        """
+        left, top, bottom = (int(v) for v in row_panel(name_box, self.width))
+        enlarged = cv2.resize(self.img[top:bottom, left:], (0, 0), fx=ROW_ZOOM, fy=ROW_ZOOM, interpolation=cv2.INTER_CUBIC)
+        return [b for b in self.boxes if b.x <= left or not top <= b.y <= bottom] + [
+            TextBox(b.text, b.conf, left + b.x / ROW_ZOOM, top + b.y / ROW_ZOOM, b.w / ROW_ZOOM, b.h / ROW_ZOOM)
+            for b in recognize(enlarged)]
 
     def extract_result_summary(self, exp_name: str | None = None) -> dict:
         """提取结算页结果与资源；已知远征按结果查表确保零误差，未知远征在整图漏读时裁切纯数字列放大重识。"""
@@ -910,7 +933,14 @@ class ExpeditionBot:
         raise BotError(f"切换到 {chapter} 失败（章节不在可见列表或任务名识别失败）。")
 
     def current_row(self, exp: Expedition) -> Row | None:
-        return parse_rows(self.ctl.boxes, [exp.name], self.ctl.width, self.done_words).get(exp.name)
+        """列表里这支舰队的那一行。整图认不出它的状态时，放大这一行再认一次。"""
+        c = self.ctl
+
+        def read(boxes):
+            return parse_rows(boxes, [exp.name], c.width, self.done_words).get(exp.name)
+
+        row = read(c.boxes)
+        return read(c.reread_row(row.name_box)) if row is not None and row.state == "unknown" else row
 
     def _check_fleets(self, exp: Expedition, seen_fleet: int | None, tag_prefix: str) -> int | None:
         """校验当前帧里的舰队号集合：唯一且与设置一致才返回舰队号，冲突或不符就不能继续点。"""

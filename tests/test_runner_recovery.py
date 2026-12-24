@@ -174,7 +174,7 @@ class RunnerTestBase(unittest.TestCase):
                 raise AssertionError("探测次数超出脚本")
             st = statuses.pop(0)
             return st, (Screen(st) if st in ("home", "expedition", "sortie", "prepare",
-                                             "danger", "unknown", "disconnected",
+                                             "danger", "unknown", "disconnected", "reconnecting",
                                              "result", "continue_dialog") else None), ""
 
         self.runner.bot.probe_screen = mock.Mock(side_effect=fn)
@@ -247,7 +247,7 @@ class TransientBackoffTests(RunnerTestBase):
 
     def test_probe_statuses_never_trigger_run_once(self):
         for status in ("game_not_running", "window_missing", "occluded",
-                       "disconnected", "unknown", "error"):
+                       "disconnected", "reconnecting", "unknown", "error"):
             with self.subTest(status=status):
                 self.make_runner(max_sleeps=4)
                 run_once = self.script_run_once([TransientBlock("occluded", "遮挡")])

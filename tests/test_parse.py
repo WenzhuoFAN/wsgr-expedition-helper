@@ -441,6 +441,17 @@ class DisconnectedTests(unittest.TestCase):
                 self.assertEqual(classify(boxes, W).page, "disconnected")
 
 
+    def test_reconnecting_is_told_apart_from_dialogs_that_need_the_user(self):
+        notice = B("正在重新连接服务器…", 1052, 700)
+        for label, boxes, page in (
+                ("列表还看得见", CH2_DONE + [notice], "reconnecting"),
+                ("盖在结算画面上", RESULT + [notice], "reconnecting"),
+                ("要用户点的断线弹窗", CH2_DONE + [B("连接已断开，是否重新连接", 1052, 700)], "disconnected"),
+                ("危险对话框", CH2_DONE + [notice, B("确定返回港口？", 1056, 757)], "danger")):
+            with self.subTest(label):
+                self.assertEqual(classify(boxes, W).page, page)
+
+
 class ChapterPrefixAndRegionTests(unittest.TestCase):
     """左侧章节列表的红点前缀兼容与误识别防护。"""
 

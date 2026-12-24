@@ -187,6 +187,7 @@ DISCONNECTED_NETWORK = EXP_DONE + [
     B("网络异常，连接已断开", 1052, 700),
     B("重新登录", 1052, 860),
 ]
+RECONNECTING = EXP_DONE + [B("正在重新连接服务器...", 1052, 700)]
 
 
 def without(boxes, text):
@@ -251,6 +252,8 @@ class FakeController:
         self.followed = 0
         self.touched = False  # 用户碰过鼠标键盘
         self.active = False  # 用户此刻正在动
+        self.enlarged = None  # 放大一行之后认到的整张结果；None 表示和整图认到的一样
+        self.rereads = []
 
     unexpected = Controller.unexpected
     check_page = Controller.check_page
@@ -263,6 +266,10 @@ class FakeController:
 
     def follow_user(self):
         self.followed += 1
+
+    def reread_row(self, name_box):
+        self.rereads.append(name_box.text)
+        return self.boxes if self.enlarged is None else self.enlarged
 
     def set_screen(self, boxes):
         self._last = list(boxes)
@@ -1230,6 +1237,14 @@ class GotoExpeditionTests(FlowTestBase):
                 self.assertEqual(self.ctl.saved.count("disconnected"), 1)
                 self.assertEqual(self.ctl.looked, 1)
 
+    def test_reconnecting_game_is_waited_for_without_a_click(self):
+        """断线重连时列表还看得见，但点什么都没反应：停手等着，不去点章节，也就不算失败。"""
+        self.ctl.set_screen(RECONNECTING)
+        with self.assertRaises(TransientBlock) as ctx:
+            self.bot.goto_expedition()
+        self.assertEqual((ctx.exception.reason, self.ctl.clicks, self.ctl.saved), ("reconnecting", [], ["reconnecting"]))
+        self.assertIn("重新打开游戏", str(ctx.exception))
+
     def test_unknown_game_screen_raises_transient_block_and_saves(self):
         self.ctl.set_screen([B("船坞", 500, 100), B("改修", 900, 800)])
         with self.assertRaises(TransientBlock) as ctx:
@@ -1449,9 +1464,12 @@ class ControllerRecheckTests(unittest.TestCase):
         self.assertIn("画面变了", str(ctx.exception))
 
     def test_unreadable_frame_is_looked_at_once_more(self):
-        """画面正在切换，或者漏认了字：隔一会儿再看一眼，不马上当成认不出的画面。"""
+        """画面正在切换，或者漏认了字：隔一会儿再看一眼，不马上当成认不出的画面。正在重新连接时多等几秒。"""
         for frames, page, waits in ((["home"], "home", []), (["unknown", "expedition"], "expedition", [0.8]),
-                                    (["unknown", "unknown", "home"], "unknown", [0.8]), (["result", "unknown"], "result", [])):
+                                    (["unknown", "unknown", "home"], "unknown", [0.8]), (["result", "unknown"], "result", []),
+                                    (["reconnecting", "reconnecting", "expedition"], "expedition", [1.5, 1.5]),
+                                    (["unknown", "reconnecting", "home"], "home", [0.8, 1.5]),
+                                    (["reconnecting"] * 9 + ["home"], "reconnecting", [1.5] * 8)):
             with self.subTest(frames=frames):
                 self.slept.clear()
                 seen, saved = list(frames), []
@@ -1867,6 +1885,27 @@ class ReadScreenTests(unittest.TestCase):
         self.assertEqual(self.read(self.WHOLE, self.PORT, reader=reader), ("home", "home", "出征"))
 
 
+    def test_row_is_read_again_from_its_enlarged_right_side(self):
+        """只放大这一行的右侧；位置换算回原图，那一块换成新读到的，其余照旧。"""
+        ctl = Controller("com.example.test", False, Path("/nonexistent"))
+        panel = [b for b in EXP_DONE if b.x > 0.68 * W and b.y < 600]
+
+        def reader(img):
+            ctl.img, ctl.boxes = img, EXP_ZERO_DONE
+            return ctl.reread_row(next(b for b in EXP_ZERO_DONE if b.text == "护航任务"))
+
+        boxes = self.read((), panel, size=(1500, W), reader=reader)
+        ys, xs = self.img.slices[0]
+        self.assertEqual((ys.start, ys.stop, xs.start, xs.stop), (433, 686, 1429, None))
+        self.assertEqual((self.zooms, len(self.reads)), ([2.0], 1))
+        self.assertEqual(sorted(b.text for b in boxes), sorted(b.text for b in EXP_DONE if not b.text.startswith(("奖励", "¥", "3 "))))
+        rows = parse_rows(boxes, ["护航任务", "远航训练"], W)
+        self.assertEqual([row.state for row in rows.values()], ["done", "idle"])
+        button = rows["护航任务"].button
+        for got, want in zip((button.x, button.y, button.w, button.h), (1902, 582, 50, 20)):
+            self.assertAlmostEqual(got, want)
+
+
 def chapter_screen(chapters, extra=()):
     """构造远征页：左侧章节列表 + 顶部标签 + 必要的右侧面板元素。"""
     boxes = list(TOP)
@@ -2138,6 +2177,29 @@ class RoundTests(FlowTestBase):
                 self.assertEqual((status["state"], status["due_at"] is not None), (state, expected[0] == 7199))
                 self.assertAlmostEqual(wait, expected[0], delta=1)
                 self.assertEqual(self.bot.unresolved, expected[1])
+
+    def test_row_misread_in_the_whole_picture_is_read_again_enlarged(self):
+        """低分辨率截图上，整图会漏读「收获奖励」、认错倒计时；画面不变，隔多久重看都一样，要放大这一行才认得出。"""
+        self.bot.exps = [self.exp]
+        garbled = replace(EXP_RUNNING, "01:59:59", "てヤ：LO:t0")
+        for case, whole, enlarged, then, clicks in (
+                ("漏了按钮", EXP_ZERO_DONE, EXP_DONE, (RESULT, CONTINUE_DIALOG, EXP_RUNNING), ["收获奖励", "点击继续.", "确认"]),
+                ("认错倒计时", garbled, EXP_RUNNING, (), [])):
+            with self.subTest(case=case):
+                self.ctl = self.bot.ctl = FakeController(shots_dir=Path(self._tmp.name) / "shots")
+                self.ctl.enlarged = enlarged
+                self.ctl.script(whole, *then)
+                self.assertAlmostEqual(self.bot._round(), 7199, delta=1)
+                self.assertEqual((self.status("护航任务")["state"], self.bot.unresolved), ("running", 0))
+                self.assertEqual(self.click_texts(), clicks)
+
+    def test_row_is_only_enlarged_when_its_state_is_unclear(self):
+        for screen, state, rereads in ((EXP_DONE, "done", []), (EXP_RUNNING, "running", []), (EXP_IDLE, "idle", []),
+                                       (EXP_ZERO_DONE, "unknown", ["护航任务"])):
+            with self.subTest(state=state):
+                self.ctl.rereads.clear()
+                self.ctl.set_screen(screen)
+                self.assertEqual((self.bot.current_row(self.exp).state, self.ctl.rereads), (state, rereads))
 
     def test_fleet_without_a_timer_does_not_wait_for_the_others(self):
         """只有它读不出倒计时：不能等到别的舰队回港才再看，那可能是好几个小时以后。"""

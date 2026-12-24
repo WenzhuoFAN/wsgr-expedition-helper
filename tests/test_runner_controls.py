@@ -606,6 +606,7 @@ class RunnerControlTests(unittest.TestCase):
         """界面和日志里是人话，没有 unknown、disconnected 这类内部代号。"""
         for page, detail, shown in (
             ("disconnected", "", "账号还没有重新登录，登录后会自动继续。"),
+            ("reconnecting", "", "游戏还在重新连接服务器，连上后会自动继续。一直连不上的话，请重新打开游戏。"),
             ("unknown", "", "游戏停在认不出的画面，回到港口或远征页后会自动继续。"),
             ("unknown", "你正在操作游戏，停手后再继续。", "你正在操作游戏，停手后再继续。"),
             ("error", "截图命令未完成", "截图命令未完成"),

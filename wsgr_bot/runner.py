@@ -53,6 +53,7 @@ RECOVERED_PAGES = (*NORMAL_PAGES, "own_settlement")
 _PROBE_REASONS = {"unknown": "unknown_screen"}
 _STILL_BLOCKED = {  # 只读探测没有给出说明时，告诉用户在等什么
     "disconnected": "账号还没有重新登录，登录后会自动继续。",
+    "reconnecting": "游戏还在重新连接服务器，连上后会自动继续。一直连不上的话，请重新打开游戏。",
     "unknown": "游戏停在认不出的画面，回到港口或远征页后会自动继续。",
 }
 UNFINISHED_TEXT = "可能还有一次结算没点完，开始之前先到游戏里看一眼"

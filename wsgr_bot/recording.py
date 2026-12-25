@@ -6,12 +6,13 @@ import logging
 import math
 import os
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
 
 from .dashboard_model import fmt_wait
 from .parse import PAGE_NAMES
+from .sortie import DEPART, complete_pages
 from .stats import atomic_write_text
 
 log = logging.getLogger("wsgr_gui")
@@ -36,6 +37,8 @@ class Step:
     wait: float  # 上一下松开之后隔多久按下
     hold: float  # 按住多久
     path: tuple[tuple[float, float, float], ...]  # （按下后多久, x, y），从窗口左上角量起；点击只有一个位置
+    page: str = ""  # 点的时候是哪个画面，认不出时为空
+    button: str = ""  # 点的是哪个按钮；在出征页上是选中的地图，比如 9-5
 
 
 @dataclass
@@ -52,7 +55,14 @@ class Recording:
         """执行一次大约要多久。"""
         return sum(step.wait + step.hold for step in self.steps) + self.last_wait
 
+    @property
+    def sails(self) -> bool:
+        """里面有出征：出海之后按画面执行，不看录下的时间。"""
+        return any(step.button == DEPART for step in self.steps)
+
     def describe(self) -> str:
+        if self.sails:
+            return f"{len(self.steps)} 步 · 出征后看画面点，不看时间"
         start = f"从{PAGE_NAMES[self.page]}开始" if self.page else "不核对开始画面"
         return f"{len(self.steps)} 步 · 一次约 {fmt_wait(self.seconds)} · {start}"
 
@@ -61,7 +71,9 @@ class Recording:
             "name": self.name, "times": self.times, "page": self.page, "size": list(self.size),
             "last_wait": round(self.last_wait, 3),
             "steps": [{"wait": round(step.wait, 3), "hold": round(step.hold, 3),
-                       "path": [[round(at, 3), round(x, 3), round(y, 3)] for at, x, y in step.path]}
+                       "path": [[round(at, 3), round(x, 3), round(y, 3)] for at, x, y in step.path],
+                       **({"page": step.page} if step.page else {}),
+                       **({"button": step.button} if step.button else {})}
                       for step in self.steps],
         }
 
@@ -70,14 +82,17 @@ class Recording:
         """内容不对时抛出 KeyError、TypeError 或 ValueError。"""
         steps = tuple(
             Step(_seconds(step["wait"]), _seconds(step["hold"]),
-                 tuple((_seconds(at), _finite(x), _finite(y)) for at, x, y in step["path"]))
+                 tuple((_seconds(at), _finite(x), _finite(y)) for at, x, y in step["path"]),
+                 str(step.get("page", "")), str(step.get("button", "")))
             for step in data["steps"])
         width, height = (_finite(value) for value in data["size"])
         page = str(data.get("page", ""))
         if not steps or not all(step.path for step in steps) or width <= 0 or height <= TITLE_BAR:
             raise ValueError("没有可以执行的点击")
-        return cls(str(data["name"]), steps, _seconds(data["last_wait"]), (width, height),
-                   page if page in PAGE_NAMES else "", parse_times(data.get("times", 1)))
+        page = page if page in PAGE_NAMES else ""
+        steps = complete_pages(steps, page, (width, height))
+        return cls(str(data["name"]), steps, _seconds(data["last_wait"]), (width, height), page,
+                   parse_times(data.get("times", 1)))
 
 
 def _finite(value) -> float:
@@ -180,7 +195,7 @@ def vary_place(step: Step, size: tuple[float, float], rng: random.Random = _rng)
         return min(max(moved, min(0.0, low + limit - min(values))), max(0.0, high - limit - max(values)))
 
     dx, dy = offset(xs, 0.0, size[0]), offset(ys, TITLE_BAR, size[1])
-    return Step(step.wait, step.hold, tuple((at, px + dx, py + dy) for at, px, py in step.path))
+    return replace(step, path=tuple((at, px + dx, py + dy) for at, px, py in step.path))
 
 
 # ----- 存取 -----

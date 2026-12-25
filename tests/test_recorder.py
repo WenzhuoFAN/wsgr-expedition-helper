@@ -80,7 +80,7 @@ class RecorderCase(unittest.TestCase):
             self.addCleanup(patcher.stop)
 
 
-class RecordTests(RecorderCase):
+class RecordCase(RecorderCase):
     def setUp(self):
         super().setUp()
         patcher = mock.patch.object(recorder_mod, "_uptime", lambda: self.now)
@@ -91,8 +91,13 @@ class RecordTests(RecorderCase):
             addGlobalMonitorForEventsMatchingMask_handler_=lambda mask, handler: self.monitors.append(handler) or handler,
             removeMonitor_=self.monitors.remove)
         self.naps = []
-        for target, name, value in ((recorder_mod.kit, "NSEvent", event),
-                                    (recorder_mod, "time", types.SimpleNamespace(sleep=self.naps.append))):
+        self.shown = []  # 点的那一刻，画面上的字
+        clock = types.SimpleNamespace(sleep=self.naps.append, monotonic=lambda: self.now)
+        for target, name, value in (
+            (recorder_mod.kit, "NSEvent", event), (recorder_mod, "time", clock),
+            (recorder_mod, "capture", lambda win: (types.SimpleNamespace(shape=(1640, 2102, 3), boxes=self.shown), 2.0)),
+            (recorder_mod, "read_screen", lambda img: (img.boxes, None)),
+        ):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -116,6 +121,8 @@ class RecordTests(RecorderCase):
         app = types.SimpleNamespace(processIdentifier=lambda: pid)
         self.recorder.clicks._app_activated(types.SimpleNamespace(userInfo=lambda: {kit.NSWorkspaceApplicationKey: app}))
 
+
+class RecordTests(RecordCase):
     def test_records_clicks_in_the_game(self):
         self.front = 1
         recorder = self.start()
@@ -292,7 +299,7 @@ class RecordTests(RecorderCase):
         self.assertEqual(recorder.tracker._path, [(0.0, 500, 400)])
 
 
-class PlayTests(RecorderCase):
+class PlayCase(RecorderCase):
     def setUp(self):
         super().setUp()
         self.presses, self.events = [], []
@@ -354,6 +361,8 @@ class PlayTests(RecorderCase):
         """相邻两次点击，从松开到按下隔了多久。"""
         return [round(after[0] - before[0] - before[2], 3) for before, after in zip(self.presses, self.presses[1:])]
 
+
+class PlayTests(PlayCase):
     def test_exact_replay(self):
         self.window.x = 0.0  # 录完之后窗口挪过
         self.assertEqual(self.play(times=3), ("done", "共执行 3 次"))

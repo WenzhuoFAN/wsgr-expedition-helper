@@ -318,10 +318,15 @@ PAGE_NAMES = {
 }
 
 
+def without_hint(boxes, width: float) -> list:
+    """去掉画面最下面那一行游戏提示：它会换，里面什么词都可能有，不能当成弹窗。按钮上的字没有这么长。"""
+    return [b for b in boxes if b.y < 0.7 * width or len(norm(b.text)) <= 10]
+
+
 def classify(boxes, width: float) -> Screen:
     texts = [norm(b.text) for b in boxes]
     # 1. 危险弹窗最优先
-    if any(any(w in t for w in DANGER_DIALOG_WORDS) for t in texts):
+    if any(any(w in norm(b.text) for w in DANGER_DIALOG_WORDS) for b in without_hint(boxes, width)):
         return Screen("danger")
     # 1.5 顶号/断线弹窗（盖住背景列表，绝不继续操作）
     if any(any(w in t for w in DISCONNECT_DIALOG_WORDS) for t in texts):
@@ -362,7 +367,8 @@ def classify(boxes, width: float) -> Screen:
                or any(w in norm(b.text) for w in DEFAULT_DONE_WORDS)
                for b in panel):
             return Screen("expedition", chapters)
-    if "出征" in top and "远征" in top:
+    # 选中的「出征」是白字蓝底，偶尔漏读：左边有章节、上面有另外两个标签也算
+    if "远征" in top and ("出征" in top or ("战役" in top and len(chapters) >= 2)):
         return Screen("sortie", chapters)
     bottom = [norm(b.text) for b in boxes if b.y > width * 0.6]
     if "出征" in bottom and ("船坞" in bottom or "任务" in bottom):

@@ -2,6 +2,7 @@
 
 录制：Recorder.listen() 之后在主线程收鼠标事件，prepare() 在后台线程打开游戏、开始录，finish() 得到录好的操作。
 执行：Player 在后台线程里一步步点，和 Runner 一样用 on_event 报告进度。点击直接交给游戏（见 background），不占你的鼠标。
+录下的操作里有出征时，出海之后只看画面、不看时间（见 sortie）：每一仗打多久、有没有夜战，每次都不一样。
 两者都要先拿到 inputs.hands，值守正在处理一轮时等它做完，之后值守自己会让开。
 """
 from __future__ import annotations
@@ -9,22 +10,28 @@ from __future__ import annotations
 import logging
 import math
 import os
+import random
 import subprocess
 import threading
 import time
+from dataclasses import replace
 from typing import Callable
 
 import AppKit as kit
 import Quartz
 
 from . import background, inputs
-from .bot import DANGER_TEXT, NORMAL_PAGES, SECOND_LOOK_SECONDS, Controller
+from .bot import DANGER_TEXT, NORMAL_PAGES, SECOND_LOOK_SECONDS, Controller, read_screen
 from .parse import PAGE_NAMES
 from .recording import (
     LAST_WAIT_SECONDS, MIN_HOLD_SECONDS, TITLE_BAR, Recording, Step, Tracker, same_shape, to_recorded, to_screen,
     vary_hold, vary_place, vary_wait,
 )
-from .window import CaptureError, find_game_window, on_screen, verify_target
+from .sortie import (
+    ADVANCE, ASHORE, BADGE_SIDE, CONTINUE, CONTINUE_SPOT, DEPART, DETOUR, EXERCISE, HURT_AHEAD, PASSED, REFUSED, RETRY,
+    Act, Scene, Voyage, cannot_play, complete_pages, damaged, label_step, read_scene, refusal, scene_name,
+)
+from .window import CaptureError, capture, find_game_window, on_screen, verify_target
 
 log = logging.getLogger("wsgr_gui")
 
@@ -40,7 +47,28 @@ IDLE_SECONDS, ANSWER_SECONDS = 3.0, 2.5  # 先看这么久画面自己动不动�
 RESTLESS_CELLS = 10  # 画面自己就变这么多格（共 6912 格），就不判断点击有没有反应：宁可漏掉，也不能误停
 UNANSWERED_CLICKS = 3  # 连着这么多下画面都没变，就是没点到
 SWITCH_SECONDS = 1.5  # 切换桌面的动画要这么久
+RECONNECT_PATIENCE = 120.0  # 游戏自己在重新连接，最多等这么久
 GONE_REMIND, GONE_PATIENCE = 30.0, 600.0  # 看不到游戏窗口（最小化、在别的桌面）：等这么久提醒一次，最多等这么久
+MAX_READING, READING_PATIENCE = 8, 3.0  # 录制时最多同时有几张截图在认字；结束录制时最多等它们这么久
+MAX_SHOTS = 12  # 录制或执行一次，最多存这么多张出征画面
+
+# 出征时
+LOOK_SECONDS, IDLE_LOOK_SECONDS = 0.7, 1.5  # 隔多久看一次画面；在战斗、航行时可以慢一点
+SURE_LOOKS = 2  # 连着看到几次才算数：画面切换到一半时认出来的不可靠
+FLICKER_SECONDS, DETOUR_SECONDS = 4.0, 1.5  # 认不出不到这么久，又回到同一个画面，当作没离开过；迂回之后很快就到下一个点
+REACT_SECONDS = 1.2  # 看到画面之后最多过这么久再点；录制时点得更快就照录制的
+RESULT_SECONDS = 2.0  # 战斗结果至少看这么久再点：大破的标记可能比「点击继续」晚出来
+PRESS_AGAIN, PRESSES = 8.0, 3  # 点了没反应（网络慢）：隔这么久再点一次，最多点几次
+PASS_AGAIN, PASSES = 2.5, 8  # 「点击继续」在动画放完之前点了不算，隔这么久再点；获得舰船的画面也这么点
+TAPS, SLOW_TAP = 4, 20.0  # 战斗结果之后认不出的画面：先点这么多下，再隔这么久点一下，也是这么多下
+BUTTON_PATIENCE = 15.0  # 画面认出来了，要点的按钮却没认出来，最多等这么久
+PAGE_PATIENCE, SEA_PATIENCE = 60.0, 300.0  # 等录制时的画面、等点过的有反应；在海上一直没有新的画面（一场战斗最多两分半）
+DIALOG_PATIENCE = 10.0  # 出征之前的对话框可能正在关，大破的可能正在修：最多等这么久
+AWAY_SECONDS = 5.0  # 看一眼花了这么久，是在等游戏窗口回来，或者等它重新连接：不算在上面这些时间里
+RETRY_SECONDS, RETRIES = 3.0, 20  # 游戏提示网络不通：点「重试」之后等这么久再看，一趟最多点几次
+
+
+HURT_TEXT = "打完有舰船大破，已经回来了。先修理，再接着执行"
 
 
 class Halted(RuntimeError):
@@ -153,6 +181,10 @@ class Recorder:
         self.page, self.size = "", (0.0, 0.0)
         self.tracker: Tracker | None = None
         self._opening = self._holding = False
+        self._pages: dict[int, tuple[Scene, float, float]] = {}  # 第几步 → 当时的画面，点在截图的哪个像素
+        self._reading: list[threading.Thread] = []
+        self._reader = threading.Lock()
+        self._shots: int | None = None  # 出征之后存了几张认不出的画面；还没出征时为 None
         self.clicks = GameClicks(ctl.bundle_id, self.handle)
         self._scroll_checked = 0.0
 
@@ -207,8 +239,17 @@ class Recorder:
         self.close()
         if not self.count:
             return None
+        deadline = time.monotonic() + READING_PATIENCE
+        for thread in self._reading:
+            thread.join(max(0.0, deadline - time.monotonic()))
+        pages = dict(self._pages)
+        steps = tuple(label_step(step, *pages[number]) if number in pages else step
+                      for number, step in enumerate(self.tracker.steps)
+                      if number not in pages or pages[number][0].page != "retry")  # 执行时会自己点「重试」
+        if not steps:
+            return None
         last_wait = LAST_WAIT_SECONDS if abandoned else max(LAST_WAIT_SECONDS, ended - self.tracker.released)
-        return Recording(name, tuple(self.tracker.steps), last_wait, self.size, self.page)
+        return Recording(name, complete_pages(steps, self.page, self.size), last_wait, self.size, self.page)
 
     def idle_seconds(self) -> float:
         """多久没有在游戏里点过了。"""
@@ -233,6 +274,11 @@ class Recorder:
                 self._say("切回游戏的那一下没有录。如果游戏对它有反应，请重新录一次")
                 return
             self.tracker.press(now, *self._recorded(x, y))
+            self._reading = [thread for thread in self._reading if thread.is_alive()]
+            if len(self._reading) < MAX_READING:  # 点得太快就不记了：那是在同一个画面上连点
+                self._reading.append(threading.Thread(
+                    target=self._read_page, args=(len(self.tracker.steps), self.win, x, y), daemon=True))
+                self._reading[-1].start()
         elif kind == kit.NSEventTypeScrollWheel:
             if now - self._scroll_checked >= SCROLL_CHECK_SECONDS:
                 self._scroll_checked = now
@@ -246,6 +292,23 @@ class Recorder:
             self.tracker.release(now, *self._recorded(x, y))
             self.last_event = now
             self.on_change()
+
+    def _read_page(self, number: int, win, x: float, y: float):
+        """趁画面还没变，截下点的这一刻，再慢慢认是哪个画面。"""
+        try:
+            img, scale = capture(win)
+            with self._reader:
+                boxes, _ = read_screen(img)
+                scene = read_scene(boxes, float(img.shape[1]))
+                self._pages[number] = scene, (x - win.x) * scale, (y - win.y) * scale
+                if scene.page == "sortie_prepare" and self._shots is None:
+                    self._shots = 0
+                elif scene.page == "unknown" and self._shots is not None and self._shots < MAX_SHOTS:
+                    self._shots += 1
+                    self.ctl.img = img
+                    self.ctl.save("record-unknown")
+        except Exception as exc:
+            log.debug("录制时没认出这一步的画面：%s", exc)
 
     def _say(self, note: str):
         if note not in self.note:
@@ -273,10 +336,13 @@ class Player:
         self._meddled = False  # 执行途中你在游戏里点过
         self._idle = 0  # 开始之前，画面自己会变多少格
         self._unanswered: int | None = 0  # 刚开始时，有几下点完画面没有变；看到变化后不再看，改为 None
-        self.times = recording.times
+        self.steps, self.times = recording.steps, recording.times
         self._where = ""  # 做到第几次第几步
         self._released = 0.0  # 上一下松开的时刻
         self._looked = -math.inf  # 上次看画面的时刻
+        self._retries = 0  # 这一趟点了几次「重试」
+        self._shots: set[str] = set()  # 存过截图的出征画面，每种一张
+        self._let_go, self._hurt = 0, False  # 替你放弃了几次夜战；最后一趟打完有舰船大破
 
     def start(self):
         """在主线程调用，结束后（收到 "end"）也要在主线程调用 close()。"""
@@ -304,7 +370,11 @@ class Player:
             finally:
                 inputs.hands.release()
             result, message = "done", f"共执行 {self.times} 次"
-            if self._unanswered:
+            if self._let_go:
+                message += f"。有 {self._let_go} 次遇到夜战，录制里没有，都选了「放弃」"
+            if self._hurt:
+                message += "。有舰船大破，记得修理"
+            if self._unanswered and not self.recording.sails:
                 message += "。没看到游戏画面有变化，到游戏里确认一下有没有点到"
         except Interrupted as exc:
             result, message = "stopped", str(exc)
@@ -326,26 +396,41 @@ class Player:
         self._open_game()
         if not same_shape(recording.size, self.ctl.win):
             raise Halted("游戏窗口的形状和录制时不一样，按钮位置对不上。把窗口调回原来的样子，或者重新录一次")
+        if why := cannot_play(self.steps):
+            raise Halted(why)
         awake = subprocess.Popen(["/usr/bin/caffeinate", "-d", "-i", "-w", str(os.getpid())])
         try:
             for turn in range(1, self.times + 1):
-                self._where = f"第 {turn}/{self.times} 次"
+                turn_name = self._where = f"第 {turn}/{self.times} 次"
                 self._tell()
+                self._retries = 0
                 self._check_start(START_LOOKS if turn == 1 else REPEAT_LOOKS)
                 if turn == 1:
                     self._watch_idle()
                 self._released = time.monotonic()
-                for number, step in enumerate(recording.steps, 1):
-                    self._where = f"第 {turn}/{self.times} 次的第 {number}/{len(recording.steps)} 步"
+                number = 0
+                while number < len(self.steps):
+                    step = self.steps[number]
+                    self._where = f"{turn_name}的第 {number + 1}/{len(self.steps)} 步"
                     self._tell()
+                    if self._hurt and step.button == DEPART:
+                        raise Halted(HURT_TEXT)
+                    if recording.sails and step.page:
+                        self._await(number)
                     self._do(step)
+                    number += 1
+                    if step.button == DEPART:
+                        self._where = turn_name
+                        number = self._sail(number)
+                if self._hurt and turn < self.times:
+                    raise Halted(HURT_TEXT)
                 if turn < self.times:
                     self._wait_until(self._released + self._vary(recording.last_wait))
         finally:
             awake.terminate()
 
-    def _tell(self):
-        self._progress(f"{self._where} · 在后台执行，可以照常用电脑")
+    def _tell(self, doing: str = "在后台执行"):
+        self._progress(f"{self._where} · {doing}，可以照常用电脑")
 
     def _vary(self, wait: float) -> float:
         return vary_wait(wait) if self.realistic else wait
@@ -423,8 +508,9 @@ class Player:
 
         正在重新连接就等它连上，之后把上一下当作刚刚松开：游戏刚恢复，录下的间隔要从头等。
         """
-        lost = False
-        for _ in range(REPEAT_LOOKS):
+        lost, looks = None, 0
+        while looks < REPEAT_LOOKS or (lost is not None and time.monotonic() - lost < RECONNECT_PATIENCE):
+            looks += 1
             status, _, detail = self.ctl.probe()
             self._looked = _clock()
             if status == "disconnected":
@@ -433,11 +519,13 @@ class Player:
                 raise Halted(detail)
             if status == "window_missing":
                 self._window()
+                lost = lost and time.monotonic()  # 看不到窗口的时间不算在重新连接里
             elif status not in ("reconnecting", "error"):
-                if lost:
+                if lost is not None:
                     self._released = time.monotonic()
                 return status
-            lost = lost or status == "reconnecting"
+            if status == "reconnecting" and lost is None:
+                lost = time.monotonic()
             self._wait_until(time.monotonic() + 1.0)
         raise Halted("游戏断线了，一直没有连上服务器" if status == "reconnecting" else detail)
 
@@ -465,6 +553,186 @@ class Player:
         self._released = background.press(win, path, hold)
         if before is not None:
             self._watch_answer(win, before)
+
+    # ----- 有出征的操作 -----
+    def _scene(self) -> Scene:
+        """看一眼现在是哪个画面。游戏提示网络不通时替你点「重试」。"""
+        retries = self._retries
+        while True:
+            self._look()
+            scene = read_scene(self.ctl.boxes, self.ctl.width)
+            if scene.page != "retry":
+                if self._retries != retries:
+                    self._tell()
+                if scene.page == "battle_result" and not scene.hurt:  # 普通屏幕上标记的字太小，放大再认一次
+                    scene = replace(scene, hurt=any(map(damaged, self.ctl.reread_left(BADGE_SIDE))))
+                return scene
+            self._retries += 1
+            if self._retries > RETRIES:
+                raise Halted("游戏一直提示网络不通，点了很多次「重试」都没有用")
+            log.info("游戏提示网络不通，点「重试」")
+            self._tell("网络不通，正在重试")
+            self._press(scene.buttons[RETRY])
+            self._wait_until(time.monotonic() + RETRY_SECONDS)
+
+    def _await(self, number: int):
+        """等录制时的那个画面出来再点。上一下没有点中就再点一次；一直不来就停，不在别的画面上点。"""
+        step, before = self.steps[number], self.steps[number - 1] if number else None
+        following = self.steps[number + 1] if number + 1 < len(self.steps) else None
+        moved = before is not None and before.page != step.page
+        began, again = time.monotonic(), 1
+        while True:
+            asked, retries = time.monotonic(), self._retries
+            scene, now = self._scene(), time.monotonic()
+            if self._retries != retries:
+                began, again = now, 1
+            elif now - asked > AWAY_SECONDS:
+                began += now - asked
+            why = refusal(scene) if scene.page != "sortie_prepare" or step.button == DEPART else ""  # 别的可能就是去修理
+            if why and now - began > DIALOG_PATIENCE:
+                self._give_up(why)
+            right = scene.page == step.page and not why
+            if right and step.page == "sortie" and step.button and following and following.page == "sortie_prepare":
+                if scene.place and scene.place != step.button:
+                    raise Halted(f"录制时出征的是 {step.button}，现在选的是 {scene.place}。先选回 {step.button}")
+                right = bool(scene.place)  # 没认出是哪张地图，再看一眼
+            if right:
+                break
+            if now - began > PAGE_PATIENCE:
+                if scene.page == step.page:
+                    self._give_up(f"没认出现在选的是什么，录制时是 {step.button}。到游戏里看一眼")
+                self._give_up(f"这一步是在{scene_name(step.page)}点的，现在停在{scene_name(scene.page)}")
+            if moved and scene.page == before.page and now - self._released > PRESS_AGAIN and again < PRESSES:
+                again += 1
+                self._do(replace(before, wait=0.0))
+            self._wait_until(time.monotonic() + LOOK_SECONDS)
+        if moved or before is None:  # 画面来得晚，也留一点反应时间
+            self._released = max(self._released, time.monotonic() + min(REACT_SECONDS, step.wait) - step.wait)
+
+    def _sail(self, number: int) -> int:
+        """出征之后看着画面打完这一趟。返回回来之后接着做第几步（从 0 数起）。"""
+        voyage = Voyage(self.steps, number, self._spot)
+        try:
+            page = self._at_sea(voyage)
+        finally:
+            self._let_go += voyage.let_go
+        place = next((step.button for step in reversed(self.steps[:number]) if step.page in ASHORE), "")
+        self._hurt = voyage.hurt and place != EXERCISE  # 演习里打成大破，回来还是好的
+        return voyage.next_ashore(page)
+
+    def _at_sea(self, voyage: Voyage) -> str:
+        page = known = "sortie_prepare"  # 现在的画面；上一个认得出来的画面
+        act = Act("press", button=DEPART)  # 刚刚点过一次
+        began = seen = moved = time.monotonic()  # 这个画面从什么时候开始、最后一次看到；上一次有进展
+        pressed, presses, looks, due = self._released, 1, 0, 0.0
+        while True:
+            asked, retries = time.monotonic(), self._retries
+            scene, now = self._scene(), time.monotonic()
+            if self._retries != retries:  # 点过的多半没有送到：等一等，画面没变就再点
+                seen, pressed, presses = now, now, min(presses, 1)
+            if now - asked > AWAY_SECONDS:
+                began, moved, seen, pressed = began + now - asked, moved + now - asked, now, now
+            voyage.notice(scene)
+            if scene.page == page:
+                seen, looks = now, looks + 1
+            elif scene.page == "unknown" and now - seen <= (
+                    DETOUR_SECONDS if presses and act and act.button == DETOUR else FLICKER_SECONDS):
+                looks = 0
+            else:
+                page, act, began, seen, presses, looks = scene.page, None, now, now, 0, 1
+                if page not in ("unknown", known):
+                    known, moved = page, now
+                    self._tell(scene_name(page))
+            if looks >= SURE_LOOKS:
+                if act is None:
+                    act = voyage.decide(scene)
+                    due = began + (RESULT_SECONDS if page == "battle_result" else self._vary(min(act.wait, REACT_SECONDS)))
+                    self._keep("after-result" if act.kind == "tap" and page == "unknown" else page)
+                    log.info("%s：%s%s", self._where, scene_name(page), f"，点「{act.button}」" if act.button else "")
+                if act.kind == "stop":
+                    self._give_up(act.note)
+                if act.kind == "home":
+                    return page
+                if voyage.hurt and act.button in (ADVANCE, DEPART):  # 决定之后才看清的也算
+                    self._give_up(HURT_AHEAD if act.button == ADVANCE else REFUSED["refused"])
+                if act.kind != "wait":
+                    tapping, passing = page == "unknown", act.kind == "tap" or page in PASSED
+                    if presses:
+                        due = pressed + (SLOW_TAP if tapping and presses >= TAPS else PASS_AGAIN if passing else PRESS_AGAIN)
+                    if now >= due:
+                        if tapping and presses >= 2 * TAPS:
+                            act = Act("wait")
+                        elif presses >= (PASSES if passing else PRESSES):
+                            if now - pressed > PAGE_PATIENCE:
+                                self._give_up(f"在{scene_name(page)}点了几次都没有反应")
+                        elif self._act(act, scene, now - (pressed if presses else began),
+                                       PAGE_PATIENCE if presses else BUTTON_PATIENCE):
+                            pressed, moved, presses = self._released, self._released, presses + 1
+            if now - moved > SEA_PATIENCE:
+                self._give_up(f"等了 {SEA_PATIENCE / 60:.0f} 分钟，一直停在{scene_name(page)}")
+            slow = act is not None and act.kind == "wait" and page in ("unknown", "battle", "sailing")
+            self._wait_until(time.monotonic() + (IDLE_LOOK_SECONDS if slow else LOOK_SECONDS))
+
+    def _act(self, act: Act, scene: Scene, waited: float, patience: float) -> bool:
+        """点下去。按钮这一眼没认出来，或者窗口刚刚动过，就先不点，返回 False；一直认不出来就停。
+
+        「点击继续」的位置是固定的，没认出来也能点。战斗结果要多等一会儿：点早了，大破的标记还没看清就过去了。
+        """
+        if act.kind == "step":
+            self._do(replace(act.step, wait=0.0))
+            return True
+        box = scene.buttons.get(act.button or (scene.hit(*self._spot(act.step)) if act.step else ""))
+        unread = PRESS_AGAIN if scene.page == "battle_result" else PASS_AGAIN
+        if act.kind == "tap" or (box is None and act.button == CONTINUE and waited > unread):
+            return self._press(CONTINUE_SPOT)
+        if box is None:
+            if waited > patience:
+                self._give_up(f"在{scene_name(scene.page)}没有找到「{act.button}」" if act.button else
+                              f"录下的位置对不上{scene_name(scene.page)}上的按钮，没有点。重新录一次就好")
+            return False
+        return self._press(box)
+
+    def _press(self, target) -> bool:
+        """在后台点一个认出来的字框，或者截图上的一个位置（按宽度算）。看完画面之后窗口动过就不点。"""
+        self._wait_until(0.0)  # 看画面的时候你点了游戏或者「停止」，就不点了
+        seen, win = self.ctl.win, self._window()
+        if self._looked == -math.inf or (win.width, win.height) != (seen.width, seen.height):
+            return False
+        if isinstance(target, tuple):
+            x, y, w, h = (self.ctl.width * part for part in (*target, 0.03, 0.01))
+        else:
+            x, y, w, h = target.x, target.y, target.w, target.h
+        hold = 0.09
+        if self.realistic:
+            x, y = x + random.uniform(-0.3, 0.3) * w, y + random.uniform(-0.3, 0.3) * h
+            hold = random.uniform(0.07, 0.13)
+        x, y = win.x + x / self.ctl.scale, win.y + y / self.ctl.scale
+        if not on_screen(x, y):
+            raise Halted("要点的位置在屏幕外面，请把整个游戏窗口移到屏幕里")
+        self._released = background.press(win, [(0.0, x, y)], hold)
+        return True
+
+    def _spot(self, step: Step) -> tuple[float, float]:
+        """录下的位置在这张截图里是哪个像素。"""
+        win = self.ctl.win
+        x, y = to_screen(*step.path[0][1:], self.recording.size, win)
+        return (x - win.x) * self.ctl.scale, (y - win.y) * self.ctl.scale
+
+    def _keep(self, page: str):
+        """每种出征画面存一张截图：认错了、没见过的，以后才有得查。"""
+        if page not in self._shots and len(self._shots) < MAX_SHOTS:
+            self._shots.add(page)
+            self._save(page)
+
+    def _save(self, name: str):
+        try:
+            self.ctl.save(f"sortie-{name}")
+        except Exception as exc:
+            log.debug("出征画面没有存下来：%s", exc)
+
+    def _give_up(self, message: str):
+        self._save("stopped")
+        raise Halted(message)
 
     # 游戏收不到后台点击时不会报错。不看一眼的话，会一直空点到最后还说执行完了
     def _glance(self, win):

@@ -76,7 +76,7 @@ SETTLEMENT_PATIENCE_SECONDS = 20.0  # 一轮里最多这样等多久；还不行
 ANSWER_LOOKS = 10  # 点了「确认」「开始远征」之后最多看几次结果，每次隔 1.5 秒；网络慢时要等一会儿
 CHAPTER_LOOKS = 4  # 点了章节之后最多看几次列表有没有切过去
 CHAPTER_TEXT_WIDTH = 0.055  # 实测：「第X章」这几个字占整图宽度的多少（远近不同，0.049～0.065）
-HOME_CORNER_WIDTH = 3150.0  # 认港口时把右下角放大到相当于整图这么宽
+ZOOMED_WIDTH = 3150.0  # 认港口的右下角、舰船大破的标记时，放大到相当于整图这么宽
 ROW_ZOOM = 2.0  # 整图认不出一行的状态时，把这一行右侧放大这么多倍再认
 SECOND_LOOK_SECONDS = 0.8  # 偶尔有一帧认不出或认错（画面正在切换、漏字），隔这么久再看一眼才下结论
 RECONNECT_LOOKS = 8  # 游戏正在重新连接时最多再看几次，每次隔 1.5 秒；多半几秒就连上了
@@ -177,7 +177,7 @@ def read_screen(img) -> tuple[list[TextBox], Screen]:
     screen = classify(boxes, float(w))
     if screen.page != "unknown":
         return boxes, screen
-    x0, y0, zoom = w // 2, int(h * 0.8), max(1.0, HOME_CORNER_WIDTH / w)
+    x0, y0, zoom = w // 2, int(h * 0.8), max(1.0, ZOOMED_WIDTH / w)
     corner = cv2.resize(img[y0:h, x0:w], (0, 0), fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC)
     again = [b for b in boxes if b.x < x0 or b.y < y0] + [
         TextBox(b.text, b.conf, x0 + b.x / zoom, y0 + b.y / zoom, b.w / zoom, b.h / zoom) for b in recognize(corner)]
@@ -689,6 +689,15 @@ class Controller:
         return [b for b in self.boxes if b.x <= left or not top <= b.y <= bottom] + [
             TextBox(b.text, b.conf, left + b.x / ROW_ZOOM, top + b.y / ROW_ZOOM, b.w / ROW_ZOOM, b.h / ROW_ZOOM)
             for b in recognize(enlarged)]
+
+    def reread_left(self, share: float) -> list[str]:
+        """把左边这么宽（占整图的几成）放大再认一次，返回认出来的字。"""
+        if self.img is None:
+            return []
+        w = self.img.shape[1]
+        zoom = max(1.0, ZOOMED_WIDTH / w)
+        return [norm(b.text) for b in recognize(cv2.resize(
+            self.img[:, :int(share * w)], (0, 0), fx=zoom, fy=zoom, interpolation=cv2.INTER_CUBIC))]
 
     def extract_result_summary(self, exp_name: str | None = None) -> dict:
         """提取结算页结果与资源；已知远征按结果查表确保零误差，未知远征在整图漏读时裁切纯数字列放大重识。"""

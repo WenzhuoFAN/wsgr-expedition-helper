@@ -268,7 +268,7 @@ class Assistant:
         for name, title, callback, key in (
             ("start", "开始值守", self.start, "r"), ("once", "只检查一次", self.run_once, ""),
             ("check", "立即检查", self.check_now, "k"), ("pause", "暂停", None, ""), ("resume", "继续", self.resume, ""),
-            ("stop", "停止", self.stop, "."),
+            ("stop", "停止值守", self.stop, "."),
         ):
             items[name] = menu_item(title, callback, key, enabled=lambda name=name: self.actions.get(name, False))
         pause = kit.NSMenu.alloc().initWithTitle_("暂停")
@@ -603,7 +603,7 @@ class Assistant:
         self._show_task(view, "record")
 
     def press_task(self):
-        """小浮窗和菜单栏里的按钮。"""
+        """录制时的小浮窗和菜单栏里的按钮。"""
         if self.task_action == "finish":
             self.finish_recording()
         else:
@@ -650,7 +650,7 @@ class Assistant:
             return
         log.info("开始录制操作")
         self._recording_changed()
-        self.task_panel.place(recorder.win, required=True)
+        self.task_panel.place(recorder.win)
 
     def _recording_changed(self):
         recorder = self.recorder
@@ -712,13 +712,17 @@ class Assistant:
         if self.closing or player is not self.player:
             return
         name, message = self.task_name, data["message"]
-        if kind == "progress":
+        if kind != "end":
             if not self.recordings_page.buttons["stop"].isEnabled():  # 已经点了「停止」
                 return
-            self._show_task(StateView(f"正在执行「{name}」", message, "active", "play.circle.fill"), "stop")
-            if player.ctl.win is not None:
-                self.task_panel.place(player.ctl.win, required=False)
+            view = StateView(f"正在执行「{name}」", message, "active", "play.circle.fill")
+            if kind == "waiting":
+                view = StateView(f"「{name}」在等游戏窗口", message, "warn", "hourglass")
+                if data["remind"]:
+                    self._notify_task(view.title, message, "warning")
+            self._show_task(view, "stop")
             return
+        player.close()
         result = data["result"]
         title, tone, image = {
             "done": (f"「{name}」执行完了", "ok", "checkmark.circle.fill"),
@@ -728,8 +732,10 @@ class Assistant:
         log.log(logging.WARNING if result == "failed" else logging.INFO, "%s：%s", title, message)
         self._end_task(StateView(title, message, tone, image))
         if result == "failed" or (result == "done" and time.monotonic() - self.task_began > NOTIFY_AFTER_SECONDS):
-            Notifier.from_config(self.base_cfg, logger=log).notify(
-                title, message, level="warning" if result == "failed" else "info")
+            self._notify_task(title, message, "warning" if result == "failed" else "info")
+
+    def _notify_task(self, title: str, message: str, level: str):
+        Notifier.from_config(self.base_cfg, logger=log).notify(title, message, level=level)
 
     def delete_recording(self, recording: Recording):
         if show_alert(f"删除「{recording.name or '未命名'}」？", "删除后不能恢复。", confirm="删除"):
@@ -922,9 +928,9 @@ class Assistant:
         if self.recorder is not None:
             self.recorder.cancelled = True
         if self.player is not None:
-            self.task_panel.hide()
             self.player.stop()
-            self.player.join(30.0)  # 平时马上就停；正按着鼠标时要等它松开
+            self.player.join(30.0)  # 平时马上就停；正按着时要等它松开
+            self.player.close()
         if self.runner is not None:
             self.runner.stop()
             self.runner.join(1.0)

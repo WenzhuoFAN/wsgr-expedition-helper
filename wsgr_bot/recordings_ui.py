@@ -1,4 +1,4 @@
-"""「操作录制」页，以及录制和执行时浮在游戏旁边的小窗。"""
+"""「操作录制」页，以及录制时浮在游戏旁边的小窗。"""
 from __future__ import annotations
 
 import AppKit as kit
@@ -67,8 +67,10 @@ class RecordingsPage:
         self.empty = label("还没有录好的操作", color=SECONDARY)
         self.view = scroll_page([
             self.status,
-            section("执行方式", setting_card([setting(
-                "真实模拟点击", "每次点击的位置随机偏几个像素；间隔随机加长一点，不会缩短，免得点早了", self.realistic)])),
+            section("执行方式", setting_card([
+                setting("在后台执行", "不占鼠标，游戏被别的窗口盖着也行，可以照常用电脑。只是别把游戏最小化或放到别的桌面，也别在游戏里点"),
+                setting("真实模拟点击", "每次点击的位置随机偏几个像素；间隔随机加长一点，不会缩短，免得点早了", self.realistic),
+            ])),
             section("录好的操作", card(column([self.list, row([self.empty], insets=(11, 14, 11, 14))], spacing=0),
                                   insets=(2, 0, 2, 0))),
         ])
@@ -165,9 +167,8 @@ class TaskPanel:
         set_text(self.detail, view.detail)
         self.button.setTitle_(action)
 
-    def place(self, game, *, required: bool):
-        """放到游戏窗口旁边并显示，已经显示着就不动。没有空位时，required 为真就放在屏幕右上角，
-        否则不显示，免得挡住要点的地方。"""
+    def place(self, game):
+        """放到游戏窗口旁边并显示，已经显示着就不动。没有空位时放在屏幕右上角。"""
         if self.window.isVisible():
             return
         height = kit.NSScreen.screens()[0].frame().size.height
@@ -177,8 +178,6 @@ class TaskPanel:
                       kit.NSScreen.mainScreen()).visibleFrame()
         origin = panel_origin(window, screen)
         if origin is None:
-            if not required:
-                return
             origin = NSMaxX(screen) - PANEL_SIZE[0] - PANEL_GAP, NSMaxY(screen) - PANEL_SIZE[1] - PANEL_GAP
         self.window.setFrameOrigin_(origin)
         self.window.orderFrontRegardless()

@@ -12,7 +12,7 @@ try:
 except ImportError as exc:
     raise unittest.SkipTest(f"没有运行所需的依赖：{exc}")
 
-inputs = recorder_mod.inputs
+inputs, background = recorder_mod.inputs, recorder_mod.background
 DOWN, DRAG, UP = kit.NSEventTypeLeftMouseDown, kit.NSEventTypeLeftMouseDragged, kit.NSEventTypeLeftMouseUp
 SCROLL = kit.NSEventTypeScrollWheel
 GAME = types.SimpleNamespace(pid=7, x=100.0, y=50.0, width=1051.0, height=820.0)
@@ -22,13 +22,19 @@ def tap(wait, x, y, hold=0.1):
     return Step(wait, hold, ((0.0, x, y),))
 
 
+def from_you(event):
+    """当作是鼠标发出的，不是本程序发出的。"""
+    recorder_mod.Quartz.CGEventSetIntegerValueField(event, recorder_mod.Quartz.kCGEventSourceUnixProcessID, 501)
+    return event
+
+
 class FakeGame:
     """代替 Controller：按脚本给出每次看到的画面。"""
     bundle_id = "game"
 
     def __init__(self, pages=()):
         self.pages, self.looks = list(pages), 0
-        self.win, self.running, self.touched, self.began = None, True, False, False
+        self.win, self.running = None, True
         self.yield_to_user = True
 
     def _game_pid(self):
@@ -41,12 +47,6 @@ class FakeGame:
         self.looks += 1
         page = self.pages.pop(0) if len(self.pages) > 1 else self.pages[0] if self.pages else "home"
         return page, None, ""
-
-    def begin(self):
-        self.began = True
-
-    def user_touched(self, slack):
-        return self.touched
 
 
 class RecorderCase(unittest.TestCase):
@@ -114,7 +114,7 @@ class RecordTests(RecorderCase):
         """系统通知哪个应用到了最前面。"""
         self.front = pid
         app = types.SimpleNamespace(processIdentifier=lambda: pid)
-        self.recorder._app_activated(types.SimpleNamespace(userInfo=lambda: {kit.NSWorkspaceApplicationKey: app}))
+        self.recorder.clicks._app_activated(types.SimpleNamespace(userInfo=lambda: {kit.NSWorkspaceApplicationKey: app}))
 
     def test_records_clicks_in_the_game(self):
         self.front = 1
@@ -224,7 +224,7 @@ class RecordTests(RecorderCase):
 
     def test_fingers_resting_on_the_trackpad_are_not_scrolling(self):
         recorder = self.start()
-        wheel = recorder_mod.Quartz.CGEventCreateScrollWheelEvent(None, 0, 1, 0)
+        wheel = from_you(recorder_mod.Quartz.CGEventCreateScrollWheelEvent(None, 0, 1, 0))
         recorder_mod.Quartz.CGEventSetLocation(wheel, (600, 450))
         for delta, noted in ((0.0, False), (2.0, True)):
             self.now += 1
@@ -286,7 +286,8 @@ class RecordTests(RecorderCase):
 
     def test_real_mouse_event_uses_screen_coordinates_from_the_top(self):
         recorder = self.start()
-        event = recorder_mod.Quartz.CGEventCreateMouseEvent(None, recorder_mod.Quartz.kCGEventLeftMouseDown, (600, 450), 0)
+        event = from_you(recorder_mod.Quartz.CGEventCreateMouseEvent(
+            None, recorder_mod.Quartz.kCGEventLeftMouseDown, (600, 450), 0))
         self.monitors[0](types.SimpleNamespace(CGEvent=lambda: event, type=lambda: DOWN, timestamp=lambda: self.now + 1))
         self.assertEqual(recorder.tracker._path, [(0.0, 500, 400)])
 
@@ -294,8 +295,9 @@ class RecordTests(RecorderCase):
 class PlayTests(RecorderCase):
     def setUp(self):
         super().setUp()
-        self.presses, self.events, self.cursor, self.idle, self.key_idle = [], [], (0.0, 0.0), 60.0, 3600.0
-        self.glides = 0
+        self.presses, self.events = [], []
+        self.picture, self.answers = 0, True  # 画面；点了有没有反应
+        self.slept = 0.0  # 电脑睡过多久
         self.on_press = lambda: None
         case = self
 
@@ -314,26 +316,25 @@ class PlayTests(RecorderCase):
                     case.now += max(seconds, 0.001)
                 return self.flag
 
-        def press(path, hold, *, before_down):
-            case.now += 0.03
-            case.cursor = path[0][1:]
-            before_down()
+        def press(win, path, hold):
+            case.assertIs(win, case.window)
             case.presses.append((round(case.now, 3), path, hold))
             case.now += hold
+            case.picture += case.answers
+            released = case.now
             case.on_press()
+            return released
 
-        def glide(start, end, *, watch):
-            case.assertTrue(watch)
-            case.glides += 1
-            case.now += 0.3
+        def glance(win):
+            case.now += 0.15
+            return case.picture
 
         self.Stop = Stop
         for target, name, value in (
             (recorder_mod, "time", types.SimpleNamespace(monotonic=lambda: self.now)),
-            (recorder_mod, "user_idle_seconds", lambda: self.idle),
-            (recorder_mod, "on_screen", lambda x, y: y < 1080),
-            (recorder_mod, "_key_idle_seconds", lambda: self.key_idle), (recorder_mod.subprocess, "Popen", mock.Mock()),
-            (inputs, "press", press), (inputs, "cursor_pos", lambda: self.cursor), (recorder_mod.human, "glide", glide),
+            (recorder_mod, "on_screen", lambda x, y: y < 1080), (recorder_mod.subprocess, "Popen", mock.Mock()),
+            (recorder_mod, "_clock", lambda: self.now + self.slept), (background, "press", press), (background, "glance", glance),
+            (background, "changed", lambda before, after: 500 * (before != after)),
         ):
             patcher = mock.patch.object(target, name, value)
             patcher.start()
@@ -360,7 +361,7 @@ class PlayTests(RecorderCase):
         self.assertEqual([press[2] for press in self.presses], [0.1] * 6)
         self.assertEqual(self.gaps()[::2], [2.0] * 3)
         self.assertTrue(all(gap >= 3.0 for gap in self.gaps()[1::2]))  # 录下的最后 2 秒加上第一下之前的 1 秒
-        self.assertEqual((self.glides, self.game.began, self.front), (0, True, GAME.pid))
+        self.assertEqual(self.front, GAME.pid)
         recorder_mod.subprocess.Popen.return_value.terminate.assert_called_once()
 
     def test_realistic_replay_varies_but_is_never_early_or_far_off(self):
@@ -370,7 +371,6 @@ class PlayTests(RecorderCase):
         self.assertGreater(len(set(gaps)), 30)
         self.assertGreater(len(set(spots)), 35)
         self.assertTrue(all(abs(x - 600) <= 3 and abs(y - 450) <= 3 for x, y in spots), spots)
-        self.assertEqual(self.glides, 1)  # 在原地连点时不再画弧线
 
     def test_drag_is_released_exactly_as_recorded(self):
         flick = Step(1.0, 0.2, ((0.0, 500, 600), (0.1, 500, 500), (0.2, 500, 400)))
@@ -413,11 +413,11 @@ class PlayTests(RecorderCase):
     def test_connection_is_checked_now_and_then_when_no_wait_is_long(self):
         self.game.pages = ["home", "disconnected"]
         result, message = self.play(*[tap(2.0, 500, 400)] * 10)
-        self.assertEqual((result, len(self.presses)), ("failed", 3))
+        self.assertEqual((result, len(self.presses)), ("failed", 1))
         self.assertIn("别的设备登录", message)
 
     def test_quick_clicks_are_not_held_up_by_checks(self):
-        self.play(*[tap(0.4, 500, 400)] * 25)
+        self.play(*[tap(0.4, 500, 400)] * 20)
         self.assertEqual(self.game.looks, 1)
 
     def test_even_quick_clicks_stop_after_a_while_when_the_connection_is_lost(self):
@@ -454,45 +454,6 @@ class PlayTests(RecorderCase):
         self.game.pages = ["home", "reconnecting"]
         self.assertIn("一直没有连上", self.play(tap(1.0, 500, 400), tap(5.0, 200, 200))[1])
 
-    def test_your_hand_on_the_mouse_stops_it(self):
-        self.on_press = lambda: setattr(self.game, "touched", True)
-        self.assertEqual(self.play(), ("stopped", "你动了鼠标或键盘。停在第 1/1 次的第 2/2 步"))
-        self.assertEqual(len(self.presses), 1)
-
-    def test_a_key_stops_it_even_right_after_a_click(self):
-        """刚点完一秒内按的键，从总的空闲时间里看不出来：那是被自己的点击刷新的。"""
-        pressed = []
-        self.on_press = lambda: pressed.append(self.now + 0.4)
-        with mock.patch.object(recorder_mod, "_key_idle_seconds",
-                               lambda: self.now - pressed[0] if pressed and self.now >= pressed[0] else 3600.0):
-            self.assertEqual(self.play(*[tap(1.0, 500, 400)] * 10), ("stopped", "你动了鼠标或键盘。停在第 1/1 次的第 2/10 步"))
-        self.assertEqual(len(self.presses), 1)
-
-    def test_a_key_pressed_before_it_started_does_not_count(self):
-        with mock.patch.object(recorder_mod, "_key_idle_seconds", lambda: self.now - 999.5):  # 还没开始时按的
-            self.assertEqual(self.play()[0], "done")
-
-    def test_your_hand_during_a_long_press_stops_it(self):
-        with mock.patch.object(inputs, "press", side_effect=inputs.UserMoved("你动了鼠标")):
-            self.assertEqual(self.play(tap(1.0, 500, 400, 2.0))[0], "stopped")
-
-    def test_waits_until_you_let_go_of_the_mouse(self):
-        self.idle = 0.0
-        self.assertEqual(self.play(), ("stopped", "鼠标键盘一直在动，没有开始"))
-        self.assertEqual((self.presses, self.game.began), ([], False))
-
-    def test_moving_the_mouse_during_a_click_is_not_a_failure(self):
-        cancelled = mock.Mock(side_effect=inputs.ClickCancelled("光标已移开"))
-        with mock.patch.object(inputs, "press", cancelled):
-            cancelled.side_effect = lambda *args, **kwargs: (setattr(self, "cursor", (900.0, 1.0)), self._cancel())
-            self.assertEqual(self.play()[0], "stopped")
-            cancelled.side_effect = lambda *args, **kwargs: self._cancel()
-            self.assertEqual(self.play()[0], "failed")  # 光标一点没动：不是你动的
-
-    @staticmethod
-    def _cancel():
-        raise inputs.ClickCancelled("光标未到达目标")
-
     def test_stop(self):
         self.assertEqual(self.play(prepare=lambda player: player.stop())[0], "stopped")
         self.assertEqual(self.presses, [])
@@ -515,18 +476,6 @@ class PlayTests(RecorderCase):
         self.assertEqual((self.events[0][1]["message"], self.front), ("等值守的这一轮做完…", 1))
         hands.release.assert_not_called()
 
-    def test_hint_about_the_mouse_only_when_it_is_true(self):
-        self.play()
-        hinted = ["动一下鼠标就会停" in data["message"] for kind, data in self.events if kind == "progress"]
-        self.assertEqual(hinted, sorted(hinted))  # 前面几步动鼠标停不下来，不能这么说
-        self.assertIn("松开鼠标", [data["message"] for kind, data in self.events][hinted.index(True) - 1])
-
-    def test_covered_button_is_not_clicked(self):
-        self.covered = "「微信」的窗口"
-        result, message = self.play()
-        self.assertEqual((result, self.presses), ("failed", []))
-        self.assertIn("「微信」的窗口挡住了", message)
-
     def test_window_of_another_shape_is_refused(self):
         recording = Recording("旧", (tap(1.0, 5, 50),), 1.0, (1400.0, 820.0))
         player = Player(recording, self.game, realistic=False, on_event=lambda *event: self.events.append(event))
@@ -545,66 +494,218 @@ class PlayTests(RecorderCase):
         self.assertEqual((result, len(self.presses)), ("failed", 1))
         self.assertIn("形状变了", message)
 
-    def test_game_that_loses_the_front_before_the_button_goes_down(self):
-        look = recorder_mod.inputs.cursor_pos  # 移动鼠标之前那一刻
-        with mock.patch.object(inputs, "cursor_pos", lambda: (setattr(self, "front", 1), look())[-1]):
-            result, message = self.play()
-        self.assertEqual((result, self.presses), ("failed", []))
-        self.assertIn("不在最前面", message)
+    def test_you_keep_the_app_you_are_using(self):
+        """游戏被别的窗口盖着也照点，不切到最前面；你的鼠标、键盘在做什么都不管。"""
+        self.front, self.covered = 1, "「微信」的窗口"
+        self.on_activate = lambda: self.fail("不该切换应用")
+        self.assertEqual(self.play(times=3)[0], "done")
+        self.assertEqual((self.front, len(self.presses)), (1, 6))
+        self.assertIn("可以照常用电脑", self.events[-2][1]["message"])
 
-    def test_missing_game_or_window(self):
-        self.window = None
-        self.assertIn("找不到游戏窗口", self.play()[1])
-        self.game.running = False
+    def test_restoring_a_minimised_game_gives_you_your_app_back(self):
+        def restore():
+            self.front, self.game.win = GAME.pid, GAME
+
+        def refuse():
+            self.front = GAME.pid
+            raise RuntimeError("目标应用没有进入前台。")
+
+        self.front = 1
+        with mock.patch.object(self.game, "_ensure_window", restore):
+            self.assertEqual(self.play()[0], "done")
+            self.assertEqual(self.front, 1)
+            self.on_activate = refuse
+            self.presses, players = [], []
+            self.on_press = lambda: self.user_click(players[0], 600, 450)
+            with self.assertLogs("wsgr_gui", "WARNING"):  # 切不回去也照样执行；这时游戏在最前面，你点它一样会停
+                self.assertIn("你在游戏里点了鼠标", self.play(prepare=players.append)[1])
+            self.assertEqual(len(self.presses), 1)
+
+    def user_click(self, player, x, y, *, mark=from_you):
+        event = mark(recorder_mod.Quartz.CGEventCreateMouseEvent(None, recorder_mod.Quartz.kCGEventLeftMouseDown, (x, y), 0))
+        player.clicks._received(types.SimpleNamespace(CGEvent=lambda: event, type=lambda: DOWN, timestamp=lambda: self.now))
+
+    def switch(self, player, pid):
+        app = types.SimpleNamespace(processIdentifier=lambda: pid)
+        with mock.patch.object(recorder_mod, "_uptime", lambda: self.now):
+            player.clicks._app_activated(types.SimpleNamespace(userInfo=lambda: {kit.NSWorkspaceApplicationKey: app}))
+
+    def test_only_your_own_clicks_in_the_game_stop_it(self):
+        def switch_then_click(player):
+            self.switch(player, GAME.pid)
+            self.user_click(player, 600, 450)
+
+        for name, front, action, stops in (
+            ("在游戏里点", GAME.pid, lambda player: self.user_click(player, 600, 450), True),
+            ("点标题栏", GAME.pid, lambda player: self.user_click(player, 600, 60), False),
+            ("点别的窗口", GAME.pid, lambda player: self.user_click(player, 5, 5), False),
+            ("点一下把游戏切到前面", 1, switch_then_click, False),
+            ("系统还没说切过来", 1, lambda player: self.user_click(player, 600, 450), False),
+            ("本程序自己点的", GAME.pid, lambda player: self.user_click(player, 600, 450, mark=lambda event: event), False),
+            ("游戏已经退到后面", GAME.pid,
+             lambda player: (self.switch(player, 1), self.user_click(player, 600, 450)), False),
+        ):
+            with self.subTest(name):
+                self.front, self.presses[:] = front, []
+
+                def prepare(player):
+                    self.on_press = lambda: action(player) if len(self.presses) == 1 else None
+
+                result, message = self.play(prepare=prepare)
+                self.assertEqual((result, len(self.presses)), ("failed", 1) if stops else ("done", 2))
+                self.assertEqual("你在游戏里点了鼠标" in message, stops)
+
+    def test_clicks_before_it_started_do_not_count(self):
+        self.assertEqual(self.play(prepare=lambda player: (
+            setattr(player.clicks, "front", True), self.user_click(player, 600, 450)))[0], "done")
+
+    def leave_after_first_click(self, seconds):
+        """点完第一下，窗口离开这么久。"""
+        window, back = self.window, [None]
+
+        def leave():
+            if len(self.presses) == 1:
+                self.window, back[0] = None, self.now + seconds
+
+        def find(bundle):
+            if back[0] is not None and self.now >= back[0]:
+                self.window = window
+            return self.window
+
+        self.on_press = leave
+        return mock.patch.object(recorder_mod, "find_game_window", find)
+
+    def test_waits_while_the_window_is_away(self):
+        """最小化了、在别的桌面：等它回来，录下的间隔从头等，免得游戏刚恢复就点。"""
+        for away, wait in ((60, 2.0), (60, 30.0), (8, 2.0)):
+            with self.subTest(away=away, wait=wait), self.leave_after_first_click(away):
+                self.presses, self.events = [], []
+                self.assertEqual(self.play(tap(1.0, 500, 400), tap(wait, 200, 200))[0], "done")
+                self.assertGreaterEqual(self.gaps()[0], away + wait)
+                self.assertLess(self.gaps()[0], away + wait + 5)
+                waiting = [data["remind"] for kind, data in self.events if kind == "waiting"]
+                self.assertEqual(waiting, [False, True][:1 + (away > recorder_mod.GONE_REMIND)])  # 等久了提醒一次，不反复提醒
+                kinds = [kind for kind, _ in self.events]
+                self.assertIn("progress", kinds[len(kinds) - kinds[::-1].index("waiting"):])  # 回来后不再说在等
+
+    def test_looks_before_clicking_once_the_window_is_back(self):
+        """离开的时候可能已经断线了：不能照着点，点到「确定」会顶掉别的设备上的登录。"""
+        for wait in (0.5, 2.0, 5.0):
+            with self.subTest(wait=wait), self.leave_after_first_click(400):
+                self.presses, self.now = [], 1000.0
+                with mock.patch.object(self.game, "probe", lambda: (
+                        "disconnected" if self.now > 1200 else "home", None, "")):
+                    result, message = self.play(tap(1.0, 500, 400), tap(wait, 200, 200))
+                self.assertEqual((result, len(self.presses)), ("failed", 1))
+                self.assertIn("别的设备登录", message)
+
+    def test_looks_before_clicking_after_the_computer_slept(self):
+        def sleep():
+            self.slept, self.game.pages = 3600.0, ["disconnected"]
+
+        self.on_press = lambda: sleep() if len(self.presses) == 2 else None
+        self.assertEqual(self.play(*[tap(0.5, 500, 400)] * 5)[0], "failed")
+        self.assertEqual(len(self.presses), 2)
+
+    def test_game_on_another_desktop_is_explained_at_once(self):
+        """切到游戏会换桌面，切回来又看不到它了：不白等十分钟。"""
+        self.front = 1
+        with mock.patch.object(self.game, "_ensure_window", lambda: (
+                setattr(self, "front", GAME.pid), setattr(self.game, "win", GAME))), \
+                mock.patch.object(recorder_mod, "find_game_window", lambda bundle: self.window if self.front == GAME.pid else None):
+            result, message = self.play()
+        self.assertEqual((result, self.presses, self.front), ("failed", [], 1))
+        self.assertIn("在别的桌面", message)
+        self.assertLess(self.now, 1010)
+
+    def test_does_not_wait_forever_for_the_window(self):
+        self.on_press = lambda: setattr(self, "window", None)
+        result, message = self.play()
+        self.assertEqual((result, len(self.presses)), ("failed", 1))
+        self.assertIn("一直看不到游戏窗口", message)
+        self.assertLess(self.now, 1000 + recorder_mod.GONE_PATIENCE + 30)
+
+    def test_game_that_quit_ends_it(self):
+        self.on_press = lambda: (setattr(self, "window", None), setattr(self.game, "running", False))
+        self.assertIn("游戏退出了", self.play()[1])
         self.assertEqual(self.play(), ("failed", "游戏没有运行，先打开游戏再试"))
 
-    def test_game_pushed_to_the_back_comes_forward_again(self):
-        self.on_press = lambda: setattr(self, "front", 1)  # 别的应用自己跳到了前面
-        self.assertEqual(self.play()[0], "done")
+    def test_window_missing_while_checking_the_picture(self):
+        looks = iter(["home", "window_missing", "home"])
+        with mock.patch.object(self.game, "probe", lambda: (next(looks), None, "")):
+            self.assertEqual(self.play(tap(1.0, 500, 400), tap(5.0, 200, 200))[0], "done")
+
+    def test_clicks_that_do_nothing_are_not_reported_as_done(self):
+        """游戏收不到后台点击时，要停下来说清楚，不能空点到最后还说执行完了。"""
+        self.answers = False
+        result, message = self.play(*[tap(1.0, 500, 400)] * 10, times=5)
+        self.assertEqual((result, len(self.presses)), ("failed", recorder_mod.UNANSWERED_CLICKS))
+        self.assertIn("画面一直没有变化", message)
+        for steps, times in ((1, 1), (1, 2), (2, 1)):  # 只点了一两下，说不准：做完，但请你看一眼
+            with self.subTest(steps=steps, times=times):
+                result, message = self.play(*[tap(1.0, 500, 400)] * steps, times=times)
+                self.assertEqual(result, "done")
+                self.assertIn("到游戏里确认一下", message)
+
+    def test_one_click_without_effect_is_fine_and_is_not_watched_for_ever(self):
+        self.answers = False
+        self.on_press = lambda: setattr(self, "answers", len(self.presses) == 1)  # 第二下才有反应
+        self.assertEqual(self.play(*[tap(1.0, 500, 400)] * 10), ("done", "共执行 1 次"))
+        self.assertEqual(self.gaps()[2:], [1.0] * 7)
+
+    def moving_picture(self, *, cells_per_second, answer=0, delay=0.0):
+        """画面自己一直在慢慢变；点了之后过 delay 秒多变 answer 格。glance 给出（时刻，有反应的点击数）。"""
+        def glance(win):
+            self.now += 0.15
+            return self.now, sum(self.now >= at + hold + delay for at, _, hold in self.presses)
+
+        def changed(before, after):
+            return int(min(3.0, after[0] - before[0]) * cells_per_second) + answer * (after[1] != before[1])
+
+        return mock.patch.multiple(background, glance=glance, changed=changed)
+
+    def test_a_picture_that_moves_by_itself_is_not_an_answer(self):
+        for speed in (1, 3):
+            with self.subTest(speed=speed), self.moving_picture(cells_per_second=speed):
+                self.presses.clear()
+                self.assertEqual(self.play(*[tap(1.0, 500, 400)] * 10)[0], "failed")
+                self.assertEqual(len(self.presses), recorder_mod.UNANSWERED_CLICKS)
+
+    def test_working_clicks_never_stop_it(self):
+        """反应慢两秒，或者画面本来就动得厉害，都不能当成没点到。"""
+        for name, picture in (("反应慢", dict(cells_per_second=0, answer=4000, delay=2.0)),
+                              ("角落里有动画，每下只变一点", dict(cells_per_second=50, answer=40)),
+                              ("动得很慢，每下只变一点", dict(cells_per_second=3, answer=40)),
+                              ("动得厉害", dict(cells_per_second=1500, answer=100))):
+            with self.subTest(name), self.moving_picture(**picture):
+                self.presses.clear()
+                self.assertEqual(self.play(*[tap(5.0, 500, 400)] * 6), ("done", "共执行 1 次"))
+
+    def test_failed_glance_is_not_a_failure(self):
+        with mock.patch.object(background, "glance", side_effect=recorder_mod.CaptureError("窗口截图失败")):
+            self.assertEqual(self.play(), ("done", "共执行 1 次"))
+
+    def test_listening_for_your_clicks(self):
+        added, removed = [], []
+        event = types.SimpleNamespace(
+            addGlobalMonitorForEventsMatchingMask_handler_=lambda mask, handler: added.append(mask) or "监听",
+            removeMonitor_=removed.append)
+        recording = Recording("", (tap(1.0, 5, 50),), 1.0, (1051.0, 820.0))
+        with mock.patch.object(recorder_mod.kit, "NSEvent", event):
+            player = Player(recording, self.game, realistic=False, on_event=lambda *event: None)
+            player._thread = mock.Mock()
+            player.start()
+            player.close()
+            player.close()
+            self.assertEqual((added, removed), ([kit.NSEventMaskLeftMouseDown], ["监听"]))
+            event.addGlobalMonitorForEventsMatchingMask_handler_ = lambda mask, handler: None
+            with self.assertLogs("wsgr_gui", "WARNING"):
+                player.start()  # 监听不了也照样执行
+        self.assertEqual(player._thread.start.call_count, 2)
 
     def test_unexpected_error_still_reports_the_end(self):
-        with mock.patch.object(inputs, "press", side_effect=KeyError("坏了")), self.assertLogs("wsgr_gui", "ERROR"):
+        with mock.patch.object(background, "press", side_effect=KeyError("坏了")), self.assertLogs("wsgr_gui", "ERROR"):
             self.assertEqual(self.play()[0], "failed")
-
-
-class GlideTests(unittest.TestCase):
-    """真实模拟时鼠标沿弧线移动，途中也要看出你动了鼠标。"""
-
-    def setUp(self):
-        self.cursor, self.lag, self.posted = (100.0, 1000.0), [], []
-
-        def post(tap_point, event):
-            place = recorder_mod.Quartz.CGEventGetLocation(event)
-            self.posted.append((place.x, place.y))
-            self.lag.append((place.x, place.y))
-            self.cursor = self.lag.pop(0) if len(self.lag) > 1 else self.cursor  # 光标总是慢一步
-            if len(self.posted) == self.flick_at:
-                self.cursor = (self.cursor[0] + 60, self.cursor[1])
-
-        self.flick_at = None
-        for target, name, value in (
-            (recorder_mod.Quartz, "CGEventPost", post), (inputs, "cursor_pos", lambda: self.cursor),
-            (recorder_mod.human.time, "sleep", lambda seconds: None), (inputs.permissions, "require", lambda status: None),
-            (inputs.permissions, "input_status", dict),
-            (recorder_mod.Quartz, "CGGetDisplaysWithPoint", lambda point, *_: (0, (1,), int(0 <= point[1] < 1080))),
-        ):
-            patcher = mock.patch.object(target, name, value)
-            patcher.start()
-            self.addCleanup(patcher.stop)
-
-    def test_nobody_touching_the_mouse_is_never_a_stop(self):
-        """屏幕边上的弧线会拐到屏幕外面，光标到不了，也不能当成你动的。"""
-        for seed in range(100):
-            self.cursor, self.lag, self.posted = (100.0, 1070.0), [], []
-            recorder_mod.human.glide(self.cursor, (900.0, 1070.0), recorder_mod.human.random.Random(seed), watch=True)
-            self.assertTrue(all(y < 1080 for _, y in self.posted))
-            self.assertTrue(self.posted)
-
-    def test_a_flick_on_the_way_stops_it(self):
-        self.flick_at = 5
-        with self.assertRaises(inputs.UserMoved):
-            recorder_mod.human.glide(self.cursor, (900.0, 300.0), watch=True)
-        self.assertEqual(len(self.posted), 5)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,6 @@ def _build_quartz_stub():
     quartz.kCGEventMouseMoved = 1
     quartz.kCGEventLeftMouseDown = 2
     quartz.kCGEventLeftMouseUp = 3
-    quartz.kCGEventLeftMouseDragged = 6
     quartz.kCGMouseButtonLeft = 0
     quartz.kCGScrollEventUnitLine = 1
     quartz.kCGWindowListOptionOnScreenOnly = 1
@@ -38,7 +37,6 @@ def _build_quartz_stub():
     quartz.CGEventGetType = lambda event: event.kind
     quartz.CGEventCreate = make_event
     quartz.CGEventGetLocation = lambda event: event.location
-    quartz.CGEventSetLocation = lambda event, pos: setattr(event, "location", types.SimpleNamespace(x=pos[0], y=pos[1]))
     quartz.CGEventPost = lambda *args, **kwargs: None
     quartz.CGPreflightPostEventAccess = lambda: False
     quartz.CGRequestPostEventAccess = lambda: False
@@ -190,58 +188,6 @@ class InputTests(unittest.TestCase):
         self.assertEqual(self.post.call_count, 3)
         self.assertEqual(inputs.Quartz.CGEventGetType(self.post.call_args.args[1]),
                          inputs.Quartz.kCGEventLeftMouseUp)
-
-    def test_long_press_is_let_go_as_soon_as_the_user_moves_the_cursor(self):
-        path = [(0.0, 40, 50), (0.2, 60, 70)]
-        for name, cursor, stopped in (("没人动", (60, 70), False), ("光标还没跟上", (40, 50), False), ("用户动了", (90, 70), True)):
-            with self.subTest(name):
-                clock = types.SimpleNamespace(now=100.0)
-                self.post.reset_mock()
-                self.cursor.return_value = (40, 50)
-
-                def sleep(seconds):
-                    clock.now += seconds
-                    if clock.now > 100.3:
-                        self.cursor.return_value = cursor
-
-                with patch.object(inputs, "time", types.SimpleNamespace(monotonic=lambda: clock.now, sleep=sleep)):
-                    if stopped:
-                        with self.assertRaises(inputs.UserMoved):
-                            inputs.press(path, 3.0)
-                    else:
-                        inputs.press(path, 3.0)
-                self.assertEqual(clock.now < 101, stopped)
-                self.assertEqual(inputs.Quartz.CGEventGetType(self.post.call_args.args[1]), inputs.Quartz.kCGEventLeftMouseUp)
-
-    def test_drag_waits_for_the_cursor_to_catch_up(self):
-        clock = types.SimpleNamespace(now=100.0)
-        self.cursor.side_effect = lambda: (40, 50) if clock.now < 100.27 else (60, 70)
-        with patch.object(inputs, "time", types.SimpleNamespace(
-                monotonic=lambda: clock.now, sleep=lambda seconds: setattr(clock, "now", clock.now + seconds))):
-            inputs.press([(0.0, 40, 50), (0.2, 60, 70)], 0.2)
-        self.assertFalse(inputs.cursor_moved())
-
-    def test_drag_ends_where_the_button_is_released(self):
-        q, path = inputs.Quartz, [(0.0, 40, 50), (0.01, 60, 70), (0.02, 90, 80)]
-        for interrupted, kinds, end in (
-            (False, [q.kCGEventLeftMouseDown, q.kCGEventLeftMouseDragged, q.kCGEventLeftMouseDragged], (90, 80)),
-            (True, [q.kCGEventLeftMouseDown, q.kCGEventLeftMouseDragged], (60, 70)),
-        ):
-            with self.subTest(interrupted=interrupted):
-                self.post.reset_mock()
-                self.cursor.return_value = (40, 50)
-                times = [None, None, KeyboardInterrupt()] if interrupted else None
-                with patch.object(inputs.time, "sleep", side_effect=times):
-                    try:
-                        inputs.press(path, 0.03)
-                    except KeyboardInterrupt:
-                        self.assertTrue(interrupted)
-                events = [call.args[1] for call in self.post.call_args_list][1:]
-                self.assertEqual([q.CGEventGetType(event) for event in events], kinds + [q.kCGEventLeftMouseUp])
-                released = q.CGEventGetLocation(events[-1])
-                self.assertEqual((released.x, released.y), end)
-                self.cursor.return_value = end
-                self.assertFalse(inputs.cursor_moved())  # 是自己拖过去的，不算用户动了鼠标
 
     def test_invalid_cursor_cannot_be_used_for_input(self):
         self.cursor.side_effect = [(40, 50), (float("nan"), 50)]

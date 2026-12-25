@@ -362,10 +362,10 @@ class LaunchTests(GuiTestCase):
 
         pause = by_title["暂停"].submenu().itemArray()[0]
         self.assertFalse(pause.target().validateMenuItem_(pause))
-        self.assertEqual([enabled(title) for title in ("开始值守", "停止", "立即检查", "保存设置")],
+        self.assertEqual([enabled(title) for title in ("开始值守", "停止值守", "立即检查", "保存设置")],
                          [True, False, False, False])
         self.start()
-        self.assertEqual([enabled(title) for title in ("开始值守", "停止")], [False, True])
+        self.assertEqual([enabled(title) for title in ("开始值守", "停止值守")], [False, True])
 
     def test_opening_starts_the_timers_and_auto_start_only_when_wanted(self):
         self.app.window = mock.Mock()  # 真窗口会把位置写进系统偏好
@@ -1550,11 +1550,12 @@ class FakePlayer:
 
     def __init__(self, recording, ctl, *, realistic, on_event):
         self.recording, self.realistic, self.emit = recording, realistic, on_event
-        self.ctl, self.times, self.calls = types.SimpleNamespace(win=None), recording.times, []
+        self.times, self.calls = recording.times, []
 
     start = lambda self: self.calls.append("start")
     stop = lambda self: self.calls.append("stop")
     join = lambda self, timeout: self.calls.append("join")
+    close = lambda self: self.calls.append("close")
 
     def end(self, result, message=""):
         self.emit("end", {"result": result, "message": message})
@@ -1579,8 +1580,8 @@ class RecordingTests(GuiTestCase):
         def thread(target, **kwargs):
             return types.SimpleNamespace(start=lambda: self.threads.append(target))
 
-        def place(panel, win, *, required):
-            self.placed.append(required)
+        def place(panel, win):
+            self.placed.append(win)
             self.panel_shown = True
 
         notifier = types.SimpleNamespace(from_config=lambda cfg, logger: types.SimpleNamespace(
@@ -1625,7 +1626,7 @@ class RecordingTests(GuiTestCase):
     def test_record_then_name_it_and_set_the_count(self):
         self.assertFalse(self.page.empty.superview().isHidden())
         self.record(clicks=0)
-        self.assertEqual((self.buttons(), self.status()[0], self.placed), (["finish"], "正在录制", [True]))
+        self.assertEqual((self.buttons(), self.status()[0], self.placed), (["finish"], "正在录制", [self.recorders[0].win]))
         self.recorders[0].click()
         self.assertIn("已录 1 步", self.status()[1])
         self.assertIn("已录 1 步", self.app.task_panel.detail.stringValue())
@@ -1662,12 +1663,13 @@ class RecordingTests(GuiTestCase):
         self.assertEqual((player.times, player.realistic, player.calls), (3, True, ["start"]))
         self.assertEqual(self.buttons(), ["stop"])
         self.assertFalse(row.play.isEnabled() or row.remove.isEnabled())
-        player.ctl.win = object()
         player.emit("progress", {"message": "第 1/3 次"})
         self.assertIn("第 1/3 次", self.status()[1])
-        self.assertEqual((self.placed, self.panel_shown), ([True, False], True))
+        self.assertFalse(self.panel_shown)  # 不占鼠标，不用浮窗；在这一页和菜单栏里停
+        self.assertEqual((self.app.menu_task.title(), self.app.menu_task.isHidden()),
+                         (f"停止：正在执行「{row.recording.name}」", False))
         player.end("done", "共执行 3 次")
-        self.assertFalse(self.panel_shown)
+        self.assertEqual(player.calls, ["start", "close"])
         self.assertEqual((self.buttons(), self.status()), (["record"], (f"「{row.recording.name}」执行完了", "共执行 3 次")))
         self.assertTrue(row.play.isEnabled())
         self.assertEqual(self.notices, [])  # 很快就做完了，你还在看着
@@ -1691,6 +1693,18 @@ class RecordingTests(GuiTestCase):
         self.assertIn("已停止", self.status()[0])
         self.assertEqual((self.buttons(), self.notices), (["record"], []))
 
+    def test_waiting_for_the_window_is_seen_without_the_main_window(self):
+        row = self.add()
+        player = self.play(row)
+        waiting = f"「{row.recording.name}」在等游戏窗口"
+        player.emit("waiting", {"message": "看不到游戏窗口", "remind": False})
+        self.assertEqual((self.status(), self.app.menu_task.title()), ((waiting, "看不到游戏窗口"), f"停止：{waiting}"))
+        self.assertEqual(self.notices, [])  # 切一下桌面很平常，等久了才提醒
+        player.emit("waiting", {"message": "看不到游戏窗口", "remind": True})
+        self.assertEqual(self.notices, [(waiting, "warning")])
+        player.emit("progress", {"message": "第 1/1 次"})
+        self.assertIn("正在执行", self.app.menu_task.title())
+
     def test_you_are_notified_when_it_fails_or_took_long(self):
         row = self.add()
         self.play(row).end("failed", "游戏断线了")
@@ -1705,8 +1719,7 @@ class RecordingTests(GuiTestCase):
         self.click(self.app.task_panel.button)
         self.assertEqual(self.status()[0], "录好了 2 步")
         player = self.play(self.page.rows[0])
-        self.assertEqual(self.app.task_panel.button.title(), "停止")
-        self.app.press_task()
+        self.app.press_task()  # 菜单栏里的「停止」
         self.assertEqual(player.calls, ["start", "stop"])
 
     def test_what_was_not_recorded_is_said_until_the_end(self):
@@ -1804,7 +1817,7 @@ class RecordingTests(GuiTestCase):
     def test_quitting_stops_playing(self):
         player = self.play(self.add())
         self.app.shutdown()
-        self.assertEqual(player.calls, ["start", "stop", "join"])
+        self.assertEqual(player.calls, ["start", "stop", "join", "close"])
 
     def test_quitting_does_not_open_the_game_once_the_guard_is_done(self):
         """退出要等值守做完这一轮；这时还在排队的录制和执行也得取消，不然会把游戏切到最前面。"""

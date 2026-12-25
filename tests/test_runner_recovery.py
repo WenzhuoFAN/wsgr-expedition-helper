@@ -695,7 +695,8 @@ class ProbeReadOnlyTests(unittest.TestCase):
             for page in ("danger", "result", "continue_dialog", "home", "occluded", "disconnected", "unknown"):
                 with self.subTest(idle_needed=idle_needed, idle=idle, page=page), \
                      mock.patch.object(bot_mod, "user_idle_seconds", return_value=float(idle)):
-                    bot.ctl = mock.Mock(probe=mock.Mock(return_value=(page, None, "原文")))
+                    bot.ctl = mock.Mock(probe=mock.Mock(return_value=(page, None, "原文")),
+                                        idle_seconds=bot_mod.user_idle_seconds)
                     told = busy if present else leftover
                     waits = page in ("result", "continue_dialog") or present and page == "danger"
                     self.assertEqual(bot.probe_screen(), ("unknown", None, told) if waits else (page, None, "原文"))

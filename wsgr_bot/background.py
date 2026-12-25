@@ -59,6 +59,7 @@ def _post(win: GameWindow, *events):
     for event in events:  # 事件是提前做好的，时间要按真正发出的时刻写，拖动的快慢才对
         Quartz.CGEventSetTimestamp(event, int(kit.NSProcessInfo.processInfo().systemUptime() * 1e9))
         Quartz.CGEventPostToPid(win.pid, event)
+    inputs.note_post()
 
 
 def press(win: GameWindow, path, hold: float) -> float:
@@ -96,8 +97,11 @@ def press(win: GameWindow, path, hold: float) -> float:
 
 # ----- 看游戏有没有反应 -----
 def glance(win: GameWindow) -> np.ndarray:
+    return shrink(capture(win)[0])
+
+
+def shrink(img: np.ndarray) -> np.ndarray:
     """缩得很小的灰度画面，只用来比较前后有没有变化。"""
-    img, _ = capture(win)
     return cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (96, 72), interpolation=cv2.INTER_AREA).astype(np.int16)
 
 

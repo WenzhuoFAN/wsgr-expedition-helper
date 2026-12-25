@@ -50,8 +50,9 @@ CONFIG = {
 class FakeRunner:
     """只记录收到的命令。"""
 
-    def __init__(self, cfg, schedule, *, dry_run=False, once=False, on_event=None):
+    def __init__(self, cfg, schedule, *, dry_run=False, once=False, on_event=None, game_use=None):
         self.cfg, self.schedule, self.dry_run, self.once, self.emit = cfg, schedule, dry_run, once, on_event
+        self.game_use, self.background = game_use, cfg["background_clicks"]
         self.calls, self.paused, self.alive, self.exit_code = [], False, False, None
 
     def start(self):
@@ -169,6 +170,7 @@ class GuiTestCase(unittest.TestCase):
     def launch(self):
         self.app = self.delegate.assistant = gui.Assistant(self.delegate)
         self.app.launch()
+        self.addCleanup(self.app.game_use.close)
 
     def reopen(self, **changes):
         """改一改配置文件，重新打开软件。"""
@@ -529,9 +531,26 @@ class RunTests(GuiTestCase):
                          ("正在启动…", {"check": False, "pause": True, "stop": True}))
         self.app.start()
         self.assertEqual(len(self.runners), 1)
+        self.assertIs(runner.game_use, self.app.game_use)
+        self.assertEqual(runner.game_use.bundle_id, CONFIG["bundle_id"])
         with mock.patch.object(self.app, "_refresh_stats") as refresh:
             self.app._tick()  # 每秒刷新一次：不会把还在运行的当成结束，也不会每次都重读统计
         self.assertEqual((self.app.runner, refresh.called), (runner, False))
+
+    def test_starting_does_not_wait_for_you_to_have_left_the_game(self):
+        """刚从游戏切过来点「开始值守」，就是要它现在动手。"""
+        self.app.game_use.activated(CONFIG["bundle_id"])
+        self.app.game_use.activated("com.apple.finder")
+        self.assertLess(self.app.game_use.idle(), 60)
+        self.start()
+        self.assertGreater(self.app.game_use.idle(), 1e9)
+
+    def test_page_says_whether_the_mouse_is_needed(self):
+        runner = self.start()
+        for background, told in ((True, "可以照常用电脑"), (False, "请先别动鼠标")):
+            runner.background = background
+            runner.emit("state", {"state": "running", "message": "正在处理远征", "next_check": None})
+            self.assertIn(told, self.app.overview.detail.stringValue())
 
     def test_menus_offer_the_same_actions_as_the_buttons(self):
         def shown():
@@ -894,6 +913,18 @@ class SettingsTests(GuiTestCase):
         self.assertEqual((self.app.dirty, self.bar_text()), (False, "设置已保存"))
         self.timers[-1].fire()
         self.assertIsNone(self.bar_text())
+
+    def test_background_switch_is_on_unless_turned_off(self):
+        note = self.page.idle_note.stringValue
+        self.assertTrue(ui_kit.is_on(self.page.background))
+        self.assertIn("你在操作游戏时先让开", note())
+        self.toggle(self.page.background, False)
+        self.assertIn("鼠标键盘空闲", note())
+        self.save()
+        self.assertIs(self.saved()["background_clicks"], False)
+        self.reopen(background_clicks=False)
+        self.assertFalse(ui_kit.is_on(self.app.expedition.background))
+        self.assertIn("鼠标键盘空闲", self.app.expedition.idle_note.stringValue())
 
     def test_notice_at_the_bottom_shows_its_kind_with_icon_and_color(self):
         shown = []

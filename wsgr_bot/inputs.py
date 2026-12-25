@@ -28,6 +28,12 @@ def _post(ev):
     _last_post = time.monotonic()
 
 
+def note_post():
+    """后台点击不经过这里的 _post，点完来记一笔。"""
+    global _last_post
+    _last_post = time.monotonic()
+
+
 def seconds_since_post() -> float:
     """距离本程序最后一次动鼠标多久；从没动过时为无穷大。"""
     return time.monotonic() - _last_post
@@ -123,6 +129,11 @@ def _frontmost():
 
 def frontmost_pid() -> int:
     return int(_frontmost().processIdentifier())
+
+
+def frontmost_bundle_id() -> str | None:
+    app = AppKit.NSWorkspace.sharedWorkspace().frontmostApplication()
+    return app.bundleIdentifier() if app is not None else None
 
 
 def frontmost_app_name() -> str | None:

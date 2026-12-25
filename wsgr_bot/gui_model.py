@@ -236,6 +236,7 @@ def form_from_config(cfg: dict) -> dict:
         "delay_max": delay_max,
         "auto_start_on_launch": bool(cfg.get("auto_start_on_launch", False)),
         "auto_relaunch_game": bool(cfg.get("auto_relaunch_game", False)),
+        "background_clicks": bool(cfg.get("background_clicks", True)),
         "minimize_to_menubar": bool(cfg.get("minimize_to_menubar", True)),
         "macos_notify": bool(notifications.get("macos_enabled", True)),
         "webhook_url": str(notifications.get("webhook_url", "") or ""),
@@ -310,6 +311,7 @@ def config_from_form(form: dict, base_cfg: dict) -> dict:
     for form_key, cfg_key in (
         ("auto_start_on_launch", "auto_start_on_launch"),
         ("auto_relaunch_game", "auto_relaunch_game"),
+        ("background_clicks", "background_clicks"),
         ("minimize_to_menubar", "minimize_to_menubar"),
         ("menubar_countdown", "menubar_countdown"),
     ):

@@ -14,11 +14,13 @@
   * 只点白名单按钮（章节、远征标签、出征、派遣舰队、N队、开始远征、返回箭头、完成类按钮）。
   * 含「取消/返航/购买/钻石…」的按钮一律不点；出现危险对话框立即停止。
   * 每次点击前用最新截图重新核对按钮仍在原位、文字未变。
-  * 用户正在操作电脑时不抢鼠标；运行时段结束后不再点击。
+  * 后台点击（默认）：不动光标、不切窗口，用户正在操作游戏时才让开；关掉后把游戏切到最前面点，用户在用电脑时就让开。
+  * 运行时段结束后不再点击。
 """
 from __future__ import annotations
 
 import logging
+import math
 import random
 import subprocess
 import time
@@ -58,7 +60,7 @@ from .parse import (
 )
 from .retention import DEFAULT_RETENTION_HOURS, parse_retention_hours, prune_shots
 from .stats import format_daily_summary
-from .window import CaptureError, capture, find_game_window, verify_target
+from .window import CaptureError, capture, find_game_window, on_screen, verify_target
 
 log = logging.getLogger("wsgr")
 DEFAULT_BUNDLE_ID = "com.moefantasy.zhanjianshaonv"
@@ -78,11 +80,15 @@ HOME_CORNER_WIDTH = 3150.0  # 认港口时把右下角放大到相当于整图�
 ROW_ZOOM = 2.0  # 整图认不出一行的状态时，把这一行右侧放大这么多倍再认
 SECOND_LOOK_SECONDS = 0.8  # 偶尔有一帧认不出或认错（画面正在切换、漏字），隔这么久再看一眼才下结论
 RECONNECT_LOOKS = 8  # 游戏正在重新连接时最多再看几次，每次隔 1.5 秒；多半几秒就连上了
+ANSWERED_CELLS = 50  # 实测：同一个画面缩小后只差 0～15 格（共 6912 格），换个章节就差 115 格以上
+IGNORED_ROUNDS = 2  # 连着这么多轮，后台点的每一下都没反应，就改回把游戏切到最前面再点
+BACKGROUND_RETRY_SECONDS = 3600.0  # 改回去这么久之后，再试一轮后台点击：没反应也可能只是有弹窗挡着
 NORMAL_PAGES = ("home", "sortie", "expedition", "prepare")
 # 界面、通知和日志里会原样显示
 DANGER_TEXT = "画面上有返航、购买一类的危险对话框，软件不会替你点，请到游戏里手动关闭。"
 DISCONNECTED_TEXT = "游戏提示账号已在其他设备登录或连接断开，等待重新登录后自动恢复。"
 RECONNECTING_TEXT = "游戏断线了，正在重新连接服务器，等待连上后自动恢复。一直连不上的话，请重新打开游戏。"
+IGNORED_TEXT = "后台点击没有反应，先改回把游戏切到最前面再点，你在用电脑时会等你停手。过一小时会再试后台点击。"
 LEFTOVER_TEXT = "游戏停在远征结算或「继续远征」画面，软件不会替你点。"
 _ROW_STATE_LABELS = {"running": "远征中", "done": "已回港，等待收取", "idle": "空闲，等待派遣", "unknown": "未识别"}
 _OUTCOME_LABELS = {
@@ -125,7 +131,7 @@ class PageChanged(SafetyStop):
 class TransientBlock(RuntimeError):
     """临时受阻（窗口被遮挡、游戏未运行、顶号断线、用户在其他界面等）：只读等待恢复，不计入连续失败。
 
-    reason：occluded / unknown_screen / disconnected / reconnecting / game_not_running / window_missing / wrong_fleet
+    reason：occluded / unknown_screen / disconnected / reconnecting / game_not_running / window_missing / off_screen / wrong_fleet
     """
 
     def __init__(self, reason: str, message: str = ""):
@@ -180,7 +186,7 @@ def read_screen(img) -> tuple[list[TextBox], Screen]:
 
 
 class UserBusy(RuntimeError):
-    """用户正在使用电脑：本轮推迟。"""
+    """用户正在使用电脑（后台点击时：正在操作游戏）：本轮推迟。"""
 
 
 @dataclass
@@ -205,13 +211,58 @@ def user_idle_seconds() -> float:
         Quartz.kCGEventSourceStateHIDSystemState, Quartz.kCGAnyInputEventType))
 
 
+class GameUse:
+    """用户有没有在操作游戏。后台值守时，只要他不碰游戏，用电脑做别的事都不用让开。
+
+    游戏在最前面时动了鼠标键盘就算；刚切进、切出也算，免得他只离开一会儿，画面就被点走了。
+    切换应用的通知要靠图形界面的主线程来收，所以命令行里没有后台点击。
+    """
+
+    def __init__(self, bundle_id: str):
+        self.bundle_id = bundle_id
+        self.ours = False  # 现在是本程序在切换窗口，不算用户的
+        self._in_front = inputs.frontmost_bundle_id() == bundle_id
+        self._switched = -math.inf
+        self._observer = None
+
+    def open(self):
+        import AppKit
+        self._observer = AppKit.NSWorkspace.sharedWorkspace().notificationCenter() \
+            .addObserverForName_object_queue_usingBlock_(
+                AppKit.NSWorkspaceDidActivateApplicationNotification, None, None,
+                lambda note: self.activated(note.userInfo()[AppKit.NSWorkspaceApplicationKey].bundleIdentifier()))
+
+    def close(self):
+        import AppKit
+        observer, self._observer = self._observer, None
+        if observer is not None:
+            AppKit.NSWorkspace.sharedWorkspace().notificationCenter().removeObserver_(observer)
+
+    def activated(self, bundle_id: str | None):
+        """有应用到了最前面。"""
+        before, self._in_front = self._in_front, bundle_id == self.bundle_id
+        if (before or self._in_front) and not self.ours:
+            self._switched = time.monotonic()
+
+    def forget(self):
+        """用户自己点了「开始值守」：不用再等他离开游戏多久。"""
+        self._switched = -math.inf
+
+    def idle(self) -> float:
+        """用户上次操作游戏是多少秒前。"""
+        away = time.monotonic() - self._switched
+        return min(away, user_idle_seconds()) if inputs.frontmost_bundle_id() == self.bundle_id else away
+
+
 class Controller:
     def __init__(self, bundle_id: str, dry_run: bool, shots_dir: Path,
                  can_act: Callable[[], bool] = lambda: True,
                  retention_hours: float = DEFAULT_RETENTION_HOURS,
                  auto_relaunch_game: bool = False,
                  relaunch_cooldown: float = RELAUNCH_COOLDOWN_SECONDS,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic,
+                 game_use: GameUse | None = None):
+        """给出 game_use 就在后台点击：不动光标，不把游戏切到最前面。"""
         self.bundle_id = bundle_id
         self.dry_run = dry_run
         self.auto_relaunch_game = bool(auto_relaunch_game)
@@ -233,6 +284,14 @@ class Controller:
         self._round_began = time.monotonic()
         self._prev_pid: int | None = None
         self._prev_cursor = None
+        self.game_use = game_use
+        self.background = game_use is not None
+        self.present_seconds = PRESENT_SECONDS  # 这么久没碰鼠标键盘，才当作人不在电脑前
+        self._raised = False  # 后台点击时，这一轮为了还原窗口，把游戏切到过最前面
+        self._asked: tuple | None = None  # 后台点的上一下：（当时的页面, 当时的画面）；有反应了就清掉
+        self._answered: bool | None = None  # 这一轮在后台点的，有没有哪一下有反应；None 是还不知道
+        self._ignored = 0  # 连着几轮一下反应都没有
+        self._gave_up = 0.0  # 什么时候改回前台点击的
 
     # ----- 窗口 -----
     def _game_pid(self) -> int | None:
@@ -255,7 +314,8 @@ class Controller:
             return False
         self._last_relaunch = now
         try:
-            r = subprocess.run(["/usr/bin/open", "-b", self.bundle_id],
+            # 在后台点击时，用户可能正在打字：打开了也不切到最前面
+            r = subprocess.run(["/usr/bin/open", *(["-g"] if self.background else []), "-b", self.bundle_id],
                                capture_output=True, timeout=30)
         except Exception as exc:
             log.warning("尝试拉起游戏失败：%s", exc)
@@ -301,19 +361,35 @@ class Controller:
             if self.can_act():  # 用户已经要求停止时，不再打开游戏
                 self.maybe_relaunch_game()
             raise TransientBlock("game_not_running", "游戏没有运行，等待游戏启动。")
+        if self.background and self.yield_to_user and user_idle_seconds() < self.present_seconds:
+            raise TransientBlock("window_missing", "看不到游戏窗口，可能最小化了，或者在别的桌面。"
+                                 "你在用电脑，先不去动它；窗口回来，或者你离开电脑之后，会自动继续。")
         # 被最小化：用辅助功能把窗口还原，再切到前台
-        try:
-            subprocess.run(["osascript", "-e",
-                            'tell application "System Events" to set value of attribute "AXMinimized" '
-                            f'of windows of (first process whose unix id is {pid}) to false'],
-                           capture_output=True, timeout=10)
-        except subprocess.TimeoutExpired:
-            log.warning("还原游戏窗口超时，系统可能在等你允许「自动化（控制 System Events）」。")
-        inputs.activate_pid(pid)
-        time.sleep(1.5)
+        with self._switching():
+            try:
+                subprocess.run(["osascript", "-e",
+                                'tell application "System Events" to set value of attribute "AXMinimized" '
+                                f'of windows of (first process whose unix id is {pid}) to false'],
+                               capture_output=True, timeout=10)
+            except subprocess.TimeoutExpired:
+                log.warning("还原游戏窗口超时，系统可能在等你允许「自动化（控制 System Events）」。")
+            self._raised = True
+            inputs.activate_pid(pid)
+            time.sleep(1.5)
         self.win = find_game_window(self.bundle_id)
         if self.win is None:
             raise TransientBlock("window_missing", "找不到游戏窗口：请确认游戏窗口在当前桌面上。")
+
+    @contextmanager
+    def _switching(self):
+        """这段时间里切换窗口的是本程序，不算用户在操作游戏。"""
+        if self.game_use is not None:
+            self.game_use.ours = True
+        try:
+            yield
+        finally:
+            if self.game_use is not None:
+                self.game_use.ours = False
 
     def look(self, tag: str | None = None) -> Screen:
         self._look_once()
@@ -340,6 +416,8 @@ class Controller:
                 raise TransientBlock("occluded", str(exc)) from exc
             raise
         self.boxes, self.screen = read_screen(self.img)
+        if self._asked is not None:
+            self._check_answer()
 
     def check_page(self, when: str = "") -> Screen:
         """看一眼画面。危险对话框和断线提示在哪一步都一样：截图，绝不去点。"""
@@ -378,6 +456,7 @@ class Controller:
         inputs.mark_cursor()
         if self.dry_run:
             return
+        self._raised, self._asked, self._answered = False, None, None
         self._prev_pid = inputs.frontmost_pid()
         self._prev_cursor = inputs.cursor_pos()
 
@@ -385,17 +464,24 @@ class Controller:
         if self.dry_run or self._prev_pid is None:
             return
         try:
-            if self._prev_cursor and not self.user_active():  # 用户正拿着鼠标时不挪光标
+            background = self.background
+            if background:
+                self._judge_background()
+            if background and not self._raised:  # 什么都没动过；游戏在最前面的话，是用户自己切过去的
+                return
+            if not background and self._prev_cursor and not self.user_active():  # 用户正拿着鼠标时不挪光标
                 try:
                     inputs.move(*self._prev_cursor)
                 except ClickCancelled:
                     log.debug("光标没有回到原处，用户刚好拿起了鼠标")
             pid = self._game_pid()
             if self._prev_pid != pid and inputs.frontmost_pid() == pid:
-                inputs.activate_pid(self._prev_pid)
+                with self._switching():
+                    inputs.activate_pid(self._prev_pid)
         except Exception as e:  # 恢复失败不影响主流程
             log.warning("未能恢复前台应用或光标：%s", e)
-        self._prev_pid = None
+        finally:
+            self._prev_pid = None
 
     def follow_user(self):
         """用户停手了，接着做。中途他换到了别的应用时，结束后回到那里，而不是这一轮开始时的应用。"""
@@ -408,24 +494,36 @@ class Controller:
             log.debug("读不到当前的前台应用：%s", e)
 
     # ----- 分清是用户在操作，还是画面真的出了问题 -----
+    @property
+    def doing(self) -> str:
+        """用户在做什么时要让开。"""
+        return "操作游戏" if self.background else "使用电脑"
+
+    def idle_seconds(self) -> float:
+        """用户停手多久了：后台点击时只看他有没有操作游戏，否则动一下鼠标键盘都算。"""
+        return self.game_use.idle() if self.background else user_idle_seconds()
+
     def user_touched(self) -> bool:
-        """我们上次动鼠标（或这一轮开始）之后，用户碰过鼠标键盘没有。
+        """我们上次动鼠标（或这一轮开始）之后，用户碰过鼠标键盘（后台点击时：操作过游戏）没有。
 
         动鼠标马上就能从光标位置看出来。只按键盘或原地点击时要看系统的空闲时间：
         自己的点击也会刷新它，所以要和自己最后一次动鼠标的时刻比较，留半秒余量。
         """
         ours = min(inputs.seconds_since_post(), time.monotonic() - self._round_began)
-        return inputs.cursor_moved() or user_idle_seconds() < ours - 0.5
+        return self._cursor_moved() or self.idle_seconds() < ours - 0.5
+
+    def _cursor_moved(self) -> bool:
+        return not self.background and inputs.cursor_moved()
 
     def user_active(self) -> bool:
-        """用户此刻正在用电脑。"""
-        if user_idle_seconds() >= HANDS_OFF_SECONDS and inputs.cursor_moved():
+        """用户此刻正在用电脑（后台点击时：正在操作游戏）。"""
+        if self.idle_seconds() >= HANDS_OFF_SECONDS and self._cursor_moved():
             time.sleep(IDLE_CLOCK_LAG_SECONDS)  # 可能是刚刚才动的，空闲时间还没更新
-        return user_idle_seconds() < HANDS_OFF_SECONDS and self.user_touched()
+        return self.idle_seconds() < HANDS_OFF_SECONDS and self.user_touched()
 
     def _give_way(self):
         if self.yield_to_user and self.user_active():
-            raise UserBusy("你正在使用电脑，先不操作。")
+            raise UserBusy(f"你正在{self.doing}，先不操作。")
 
     def unexpected(self, message: str, stop: Callable[[str], RuntimeError] = SafetyStop) -> RuntimeError:
         """画面和预期不符时该抛出的异常。
@@ -433,6 +531,9 @@ class Controller:
         没人碰过电脑才是真的异常；用户刚动过，就是他自己在操作游戏，推迟到他停手之后再看。
         """
         if not self.user_touched():
+            if self.background and stop is SafetyStop and user_idle_seconds() < self.present_seconds:
+                # 用户在用别的应用，这多半是他自己打开的：请他去关掉，不结束值守
+                return TransientBlock("unknown_screen", message)
             return stop(message)
         log.info("画面和预期不符，但你刚动过鼠标或键盘，当作你在操作：%s", message)
         return UserBusy("你正在操作游戏，稍后再看。")
@@ -465,7 +566,7 @@ class Controller:
         self._give_way()
         human.think()  # 点击前随机停顿（放在核对截图之前，核对后立即点击）
         pid = self.win.pid
-        if inputs.frontmost_pid() != pid:
+        if not self.background and inputs.frontmost_pid() != pid:
             inputs.activate_pid(pid)
             time.sleep(0.4)
         if recheck or recheck_fn is not None:
@@ -482,7 +583,60 @@ class Controller:
         win = self.win
         # 在按钮文字区域内随机取点，避免每次点同一坐标
         px, py = human.point_in_box(box.x, box.y, getattr(box, "w", 40), getattr(box, "h", 30))
-        x, y = win.x + px / self.scale, win.y + py / self.scale
+        if self.background:
+            self._press_in_background(px / self.scale, py / self.scale, f"{why}「{box.text}」")
+        else:
+            self._click_in_front(win.x + px / self.scale, win.y + py / self.scale, box, why)
+        time.sleep(settle * random.uniform(0.9, 1.4))
+
+    def _press_in_background(self, left: float, top: float, what: str):
+        """left、top 是离窗口左上角多远。窗口挪了、被盖住都不要紧。"""
+        from . import background
+        self._give_way()  # 停顿和核对画面的这几秒里，用户可能已经点进了游戏
+        seen, win = self.win, find_game_window(self.bundle_id)
+        if win is None:
+            raise TransientBlock("window_missing", "游戏窗口刚刚不见了，可能最小化了，或者在别的桌面，没有点。")
+        if (win.window_id, win.width, win.height) != (seen.window_id, seen.width, seen.height):
+            raise CaptureError("窗口大小已变化，请重新截图。")
+        x, y = win.x + left, win.y + top
+        if not on_screen(x, y):
+            raise TransientBlock("off_screen", "要点的按钮在屏幕外面，请把整个游戏窗口移到屏幕里。")
+        log.info("点击 %s", what)
+        background.press(win, [(0.0, x, y)], random.uniform(0.06, 0.12))
+        self._asked = self.screen.page, background.shrink(self.img)
+
+    def _check_answer(self):
+        """后台点的上一下有没有反应。港口的画面自己会动，要离开了才算。"""
+        from . import background
+        page, before = self._asked
+        if self.screen.page != page or \
+                page != "home" and background.changed(before, background.shrink(self.img)) > ANSWERED_CELLS:
+            self._asked, self._answered = None, True
+        elif self._answered is None:
+            self._answered = False
+
+    def _judge_background(self):
+        """一轮做完了。连着几轮一下反应都没有，下一轮改回把游戏切到最前面再点。
+
+        不按一下一下算：网络慢时，反应可能晚好几秒。也不在一轮中途改，免得结算点到一半突然抢鼠标。
+        """
+        if self._answered:
+            self._ignored = 0
+        elif self._answered is False and not self.user_touched():
+            self._ignored += 1
+            if self._ignored >= IGNORED_ROUNDS:
+                log.warning("%s", IGNORED_TEXT)
+                self.background, self._gave_up = False, time.monotonic()
+                self._ignored = IGNORED_ROUNDS - 1  # 下次再试时，一轮没反应就够了
+
+    def retry_background(self):
+        """改回前台点击有一阵子了，再试试后台。"""
+        if self.game_use is not None and not self.background and \
+                time.monotonic() - self._gave_up >= BACKGROUND_RETRY_SECONDS:
+            self.background = True
+
+    def _click_in_front(self, x: float, y: float, box, why: str):
+        win = self.win
         log.info("点击 %s「%s」", why, box.text)
 
         def check():
@@ -505,7 +659,6 @@ class Controller:
                 log.info("没有点：%s", exc)
                 raise TransientBlock("occluded", f"「{box.text}」被{exc.blocker or '别的窗口'}挡住了") from exc
             raise
-        time.sleep(settle * random.uniform(0.9, 1.4))
 
     def find_result_continue_box(self):
         """在结算页找右下角唯一「点击继续」；仅在全图零候选时裁剪右下角放大重识一次。"""
@@ -623,7 +776,8 @@ class ExpeditionBot:
     def __init__(self, cfg: dict, dry_run: bool = False,
                  can_act: Callable[[], bool] = lambda: True,
                  stats_store=None,
-                 on_stats: Callable[[dict, str], None] | None = None):
+                 on_stats: Callable[[dict, str], None] | None = None,
+                 game_use: GameUse | None = None):
         base = Path(cfg.get("_base_dir", "."))
         self.stats_store = stats_store
         self.on_stats = on_stats
@@ -636,7 +790,9 @@ class ExpeditionBot:
                               dry_run, base / "logs" / "shots",
                               can_act=lambda: can_act() and self._user_idle(),
                               retention_hours=parse_retention_hours(cfg.get("retention_hours")),
-                              auto_relaunch_game=bool(cfg.get("auto_relaunch_game", False)))
+                              auto_relaunch_game=bool(cfg.get("auto_relaunch_game", False)),
+                              game_use=game_use if cfg.get("background_clicks", True) else None)
+        self.ctl.present_seconds = max(PRESENT_SECONDS, self.idle_needed)
         self.done_words = tuple(self.ui.get("done_words", DEFAULT_DONE_WORDS))
         self.status: list[dict] = [  # state 为 None 表示还没看过这支舰队
             {"chapter": e.chapter, "name": e.name, "fleet": e.fleet,
@@ -671,14 +827,14 @@ class ExpeditionBot:
         if self.ctl.dry_run:
             return True
         # 本程序自己的点击也会刷新空闲时间，因此只在本轮开始时检查
-        return getattr(self, "_round_started", False) or user_idle_seconds() >= self.idle_needed
+        return getattr(self, "_round_started", False) or self.ctl.idle_seconds() >= self.idle_needed
 
     # ---------- 受阻恢复（只读） ----------
     def probe_screen(self) -> tuple[str, Screen | None, str]:
         """纯只读探测当前游戏状态，用于受阻退避期间判断是否已恢复。
 
         停在本程序自己点开、还没走完的结算页时返回 own_settlement；不是自己点开的，等用户点完。
-        用户自己打图、逛商店时也会出现返航、购买：他还在电脑前就继续等，不当成异常。
+        用户自己打图、逛商店时也会出现返航、购买：他还在电脑前就继续等，不当成异常；人在用别的应用时，请他去关掉。
         """
         try:
             status, screen, detail = self.ctl.probe()
@@ -687,14 +843,17 @@ class ExpeditionBot:
         if status in NORMAL_PAGES:
             self.confirmed = ""
         settling = status in ("result", "continue_dialog")
+        present = max(PRESENT_SECONDS, self.idle_needed)
         if settling and self.settlement is not None:
             status = "own_settlement"
         elif settling and self.confirmed:
             status, detail = "unknown", str(_unknown_screen(self._still_open()))
-        elif (settling or status == "danger") and user_idle_seconds() < max(PRESENT_SECONDS, self.idle_needed):
+        elif (settling or status == "danger") and self.ctl.idle_seconds() < present:
             status, detail = "unknown", "你正在操作游戏，停手后再继续。"
         elif settling:
             status, detail = "unknown", str(_unknown_screen(LEFTOVER_TEXT))
+        elif status == "danger" and user_idle_seconds() < present:
+            status, detail = "unknown", DANGER_TEXT
         return status, screen, detail
 
     def user_away(self) -> bool:
@@ -1028,7 +1187,7 @@ class ExpeditionBot:
                     log.warning("结算还没点完，过几秒重新看画面：%s", told)
             while True:
                 if waited >= SETTLEMENT_PATIENCE_SECONDS:
-                    raise UserBusy("你正在使用电脑，结算还没点完。")
+                    raise UserBusy(f"你正在{self.ctl.doing}，结算还没点完。")
                 time.sleep(HANDS_OFF_SECONDS)
                 waited += HANDS_OFF_SECONDS
                 if not self.ctl.user_active():
@@ -1315,11 +1474,13 @@ class ExpeditionBot:
     def run_once(self) -> int | None:
         """处理全部目标远征。返回距离下次需要处理的秒数；None 表示未知。"""
         c = self.ctl
+        if self.settlement is None:  # 续派的「确认」只点一次，不能拿它来试
+            c.retry_background()
         if not c.dry_run:
             permissions.require(permissions.screen_status() | permissions.input_status())
-            idle = user_idle_seconds()
+            idle = c.idle_seconds()
             if idle < self.idle_needed:
-                raise UserBusy(f"你正在使用电脑（{idle:.0f}s 前有操作），稍后再试。")
+                raise UserBusy(f"你正在{c.doing}（{idle:.0f}s 前有操作），稍后再试。")
         self._round_started = True
         c.yield_to_user = self.idle_needed > 0
         c.begin()
@@ -1333,8 +1494,8 @@ class ExpeditionBot:
             time.sleep(max(0.0, 1.0 - inputs.seconds_since_post()))  # 离自己的动作太近，看不出是谁动的
             if not c.user_touched():
                 raise
-            log.info("这一轮没做完，但你刚动过鼠标或键盘，当作你在使用电脑：%s", exc)
-            raise UserBusy("你正在使用电脑，先不操作。") from exc
+            log.info("这一轮没做完，但你刚动过鼠标或键盘，当作你在%s：%s", c.doing, exc)
+            raise UserBusy(f"你正在{c.doing}，先不操作。") from exc
         finally:
             self._round_started = False
             c.end()

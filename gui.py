@@ -20,7 +20,7 @@ from Foundation import (
 from PyObjCTools import AppHelper
 
 from wsgr_bot import autostart, permissions
-from wsgr_bot.bot import DEFAULT_BUNDLE_ID, Controller
+from wsgr_bot.bot import DEFAULT_BUNDLE_ID, Controller, GameUse
 from wsgr_bot.calendar_ui import EarningsPage
 from wsgr_bot.dashboard_model import (
     LogEntry, MissionDurations, StateView, available_actions, current_status, describe_fleet, describe_state, next_return_text,
@@ -175,6 +175,7 @@ class Assistant:
         self.task_action = "record"  # 「操作录制」页现在显示哪个按钮：record / finish / stop
         self.timers = []
         self.status_item = None
+        self.game_use: GameUse | None = None
 
     # ----- 启动与界面搭建 -----
     def launch(self):
@@ -189,6 +190,8 @@ class Assistant:
         except OSError:
             log.debug("无法更新每日汇总日志", exc_info=True)
         self.durations = MissionDurations()
+        self.game_use = GameUse(self.base_cfg.get("bundle_id", DEFAULT_BUNDLE_ID))
+        self.game_use.open()
         self.recordings = RecordingStore(PROJECT_DIR / "recordings.json")
         self._build_window()
         self._build_main_menu()
@@ -509,7 +512,9 @@ class Assistant:
             # 手工改过的文件写法不一定规范，整理成页面上显示的样子。不读页面：输入法里可能有没打完的字
             self.base_cfg = config_from_form(form_from_config(self.base_cfg), self.base_cfg)
             cfg = self._run_config(self.base_cfg)
-            runner = Runner(cfg, build_schedule(cfg), dry_run=self.dry_run, once=once, on_event=on_event)
+            self.game_use.forget()
+            runner = Runner(cfg, build_schedule(cfg), dry_run=self.dry_run, once=once, on_event=on_event,
+                            game_use=self.game_use)
             runner.start()
         except Exception as exc:
             log.exception("无法开始运行")
@@ -771,7 +776,8 @@ class Assistant:
         now, runner = time.time(), self.runner
         pausing = runner is not None and runner.paused and self.state != "paused" and not self.stop_pending
         dry_run = runner is not None and runner.dry_run
-        view = describe_state(self.state, self.message, self.next_check, now=now, pausing=pausing, dry_run=dry_run)
+        view = describe_state(self.state, self.message, self.next_check, now=now, pausing=pausing, dry_run=dry_run,
+                              background=runner is not None and runner.background)
         self.actions = available_actions(self.state, running=runner is not None, once=self.once, pausing=pausing,
                                          stopping=self.stop_pending)
         self.overview.show_state(view, self.actions)
@@ -934,6 +940,8 @@ class Assistant:
         if self.runner is not None:
             self.runner.stop()
             self.runner.join(1.0)
+        if self.game_use is not None:
+            self.game_use.close()
         if self.status_item is not None:
             kit.NSStatusBar.systemStatusBar().removeStatusItem_(self.status_item)
             self.status_item = None

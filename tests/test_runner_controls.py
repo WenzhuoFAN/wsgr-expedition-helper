@@ -76,13 +76,13 @@ class FakeBot:
     away = False  # 用户不在电脑前
     records: list = []  # 入账的收取
 
-    def __init__(self, cfg, *, dry_run=False, can_act=None, stats_store=None, on_stats=None):
+    def __init__(self, cfg, *, dry_run=False, can_act=None, stats_store=None, on_stats=None, game_use=None):
         self.cfg, self.dry_run, self.can_act = cfg, dry_run, can_act
         self.idle_needed = float(cfg.get("require_user_idle_seconds", 60))
         self.exps = [bot_mod.Expedition(e["chapter"], e["name"], e["fleet"]) for e in cfg["expeditions"]]
         self.status = [{**e, "state": None, "remaining": None, "due_at": None, "reason": ""} for e in cfg["expeditions"]]
         self.settlement, self.confirmed, self.unresolved, self.former = None, "", 0, {}
-        self.ctl = types.SimpleNamespace(_last_relaunch=None, sequence_active=False)
+        self.ctl = types.SimpleNamespace(_last_relaunch=None, sequence_active=False, background=False)
         self.probes = 0
 
     take_over = bot_mod.ExpeditionBot.take_over

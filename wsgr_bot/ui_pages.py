@@ -16,8 +16,8 @@ from .gui_model import (
 )
 from .ui_kit import (
     ERROR_TEXT, MEDIUM, PRIMARY, SECONDARY, SEMIBOLD, TONE_COLORS, WARN_TEXT, Segmented, StatGrid, WSBarChart, WSPill,
-    WSProgressBar, button, card, column, combo_box, fill_width, fix, hairline, icon, is_on, label, observe, on, pin,
-    popup, pull_down, release, row, scroll_page, section, set_on, set_text, setting, setting_card, spacer, switch,
+    WSProgressBar, button, card, column, combo_box, fill_width, fix, hairline, icon, is_on, label, note_label, observe, on,
+    pin, popup, pull_down, release, row, scroll_page, section, set_on, set_text, setting, setting_card, spacer, switch,
     symbol, text_field,
 )
 
@@ -217,12 +217,15 @@ class ExpeditionPage:
 
         self.delay_min = text_field(self.changed, "最短延迟分钟数", width=52)
         self.delay_max = text_field(self.changed, "最长延迟分钟数", width=52)
-        self.idle = text_field(self.changed, "电脑空闲秒数", width=52)
+        self.background = switch(self._background_changed, "在后台收远征")
+        self.idle = text_field(self.changed, "停手秒数", width=52)
+        self.idle_note = note_label()
         self.dry_run = switch(app.toggle_dry_run, "演练模式")
         pace = setting_card([
             setting("回港后延迟收取", "每次在这个范围里随机等一会儿，不卡着点收",
                     self.delay_min, label("～", firm=True), self.delay_max, label("分钟", firm=True)),
-            setting("等你停手再操作", "鼠标键盘空闲这么久之后才会点击游戏", self.idle, label("秒", firm=True)),
+            setting("在后台收远征", "不占鼠标，也不把游戏切到最前面，可以照常用电脑。只是别把游戏最小化或放到别的桌面", self.background),
+            setting("等你停手再操作", self.idle_note, self.idle, label("秒", firm=True)),
             setting("演练模式", "只识别画面，不点击。从下一轮起生效，不用保存；重新打开软件后自动关闭", self.dry_run),
         ])
         self.view = scroll_page([
@@ -237,6 +240,7 @@ class ExpeditionPage:
         self.delay_min.setStringValue_(f"{form['delay_min']:g}")
         self.delay_max.setStringValue_(f"{form['delay_max']:g}")
         self.idle.setStringValue_(f"{form['idle_seconds']:g}")
+        set_on(self.background, form["background_clicks"])
         for item in self.windows:
             item.discard()
         self.windows = []
@@ -252,6 +256,7 @@ class ExpeditionPage:
             "delay_min": self.delay_min.stringValue(),
             "delay_max": self.delay_max.stringValue(),
             "idle_seconds": self.idle.stringValue(),
+            "background_clicks": is_on(self.background),
         }
 
     def _insert_window(self, start: str, end: str):
@@ -261,6 +266,8 @@ class ExpeditionPage:
         fill_width(item.view, self.window_list)
 
     def _refresh(self):
+        set_text(self.idle_note, "你在操作游戏时先让开，离开游戏或停手这么久之后再点" if is_on(self.background) else
+                 "鼠标键盘空闲这么久之后才会点击游戏")
         self.window_area.setHidden_(self.mode.key != "windows")
         for item in self.windows:
             item.remove.setEnabled_(len(self.windows) > 1)
@@ -268,6 +275,8 @@ class ExpeditionPage:
     def _mode_changed(self):
         self._refresh()
         self.changed()
+
+    _background_changed = _mode_changed
 
     def _add_window(self):
         self._insert_window("08:00", "12:00")

@@ -401,9 +401,14 @@ def hairline():
     return line
 
 
-def setting(title: str, note: str, *controls):
-    """设置项：左边标题和说明，右边控件。"""
-    texts = [label(title)] + ([label(note, size=11, color=SECONDARY)] if note else [])
+def note_label(text: str = ""):
+    """设置项标题下面的小字。"""
+    return label(text, size=11, color=SECONDARY)
+
+
+def setting(title: str, note, *controls):
+    """设置项：左边标题和说明，右边控件。说明会变的，给出 note_label()。"""
+    texts = [label(title)] + ([note_label(note) if isinstance(note, str) else note] if note else [])
     return row([column(texts, spacing=2), spacer(), *controls], insets=(9, 14, 9, 14))
 
 

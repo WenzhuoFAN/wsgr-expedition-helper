@@ -39,7 +39,8 @@ class StateTests(unittest.TestCase):
 
     def test_running_details(self):
         self.assertEqual(self.view("running", "正在处理远征").detail, "正在操作游戏窗口，请先别动鼠标")
-        self.assertEqual(self.view("running", "", dry_run=True).detail, "演练模式：只识别，不点击")
+        self.assertEqual(self.view("running", "正在处理远征", background=True).detail, "在后台操作，可以照常用电脑，先别在游戏里点")
+        self.assertEqual(self.view("running", "", dry_run=True, background=True).detail, "演练模式：只识别，不点击")
         self.assertEqual(self.view("running", "", pausing=True, dry_run=True).detail, "这一轮处理完就暂停")
         self.assertEqual(self.view("running", "正在停止…").title, "正在停止…")
         self.assertEqual({self.view("running", message).title for message in ("", "运行中")}, {"正在处理远征"})

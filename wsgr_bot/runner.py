@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import human, inputs
-from .bot import DANGER_TEXT, NORMAL_PAGES, ExpeditionBot, SafetyStop, TransientBlock, UserBusy
+from .bot import DANGER_TEXT, IGNORED_TEXT, NORMAL_PAGES, ExpeditionBot, GameUse, SafetyStop, TransientBlock, UserBusy
 from .notify import Notifier, validate_webhook_url
 from .parse import PAGE_NAMES
 from .retention import cleanup_logs, parse_retention_hours
@@ -47,7 +47,8 @@ log = logging.getLogger("wsgr")
 EXIT_OK, EXIT_ERROR, EXIT_CONFIG, EXIT_SAFETY = 0, 1, 2, 3
 CLEANUP_INTERVAL_SECONDS = 15 * 60
 DEFAULT_TRANSIENT_BACKOFF = (180.0, 300.0, 600.0)
-BOOL_CONFIG_KEYS = ("auto_start_on_launch", "auto_relaunch_game", "minimize_to_menubar", "menubar_countdown")
+BOOL_CONFIG_KEYS = ("auto_start_on_launch", "auto_relaunch_game", "minimize_to_menubar", "menubar_countdown",
+                    "background_clicks")
 # 只读探测到这些页面说明已恢复，可以回到正常流程
 RECOVERED_PAGES = (*NORMAL_PAGES, "own_settlement")
 _PROBE_REASONS = {"unknown": "unknown_screen"}
@@ -149,8 +150,11 @@ class Runner:
     def __init__(self, cfg: dict, schedule: Schedule, *, dry_run: bool = False, once: bool = False,
                  on_event: Callable[[str, dict], None] | None = None,
                  notifier: Notifier | None = None,
-                 stats_store: StatsStore | None = None):
+                 stats_store: StatsStore | None = None,
+                 game_use: GameUse | None = None):
+        """给出 game_use（要靠图形界面）、设置里也没有关掉时，在后台点击。"""
         validate_config(cfg)
+        self.game_use = game_use
         self.cfg = cfg
         self.schedule = schedule
         self.dry_run = dry_run
@@ -184,7 +188,7 @@ class Runner:
 
     def _make_bot(self) -> ExpeditionBot:
         bot = ExpeditionBot(self.cfg, dry_run=self.dry_run, can_act=self._can_act,
-                            stats_store=self.stats_store, on_stats=self._on_stats)
+                            stats_store=self.stats_store, on_stats=self._on_stats, game_use=self.game_use)
         if self.once:
             # 「只检查一次」是用户主动发起的，不需要等用户空闲
             bot.idle_needed = 0
@@ -203,6 +207,11 @@ class Runner:
 
     def stop(self):
         self._stop.set()
+
+    @property
+    def background(self) -> bool:
+        """现在是不是在后台点击。"""
+        return self.bot.ctl.background
 
     @property
     def paused(self) -> bool:
@@ -421,7 +430,7 @@ class Runner:
         bot = self.bot
         if not inputs.hands.acquire(blocking=False):
             raise UserBusy("正在录制或执行录好的操作，先不收远征。")
-        idle_needed = bot.idle_needed
+        idle_needed, background = bot.idle_needed, bot.ctl.background
         if forced:
             bot.idle_needed = 0
         try:
@@ -433,6 +442,9 @@ class Runner:
         finally:
             bot.idle_needed = idle_needed
             inputs.hands.release()
+            if background and not bot.ctl.background:
+                self._notify("远征助手改回前台点击", IGNORED_TEXT, level="warning",
+                             dedup_key="ignored", cooldown_sec=86400)  # 每过一小时会再试，不用每次都说
 
     def _next_wait(self, remaining: int | None) -> float:
         lo, hi = (float(v) * 60 for v in self.cfg.get("collect_delay_minutes", [2, 12]))
@@ -532,8 +544,8 @@ class Runner:
                 if status in RECOVERED_PAGES:
                     log.info("✅ 已从临时受阻中恢复（当前画面：%s），继续处理远征", PAGE_NAMES[status])
                     blocked = False  # 按钮还被盖着时只读探测看不出来，等真正做完一轮再当作恢复
-                elif status == "window_missing" and self.bot.user_away():
-                    log.info("看不到游戏窗口，你也不在电脑前，试着还原窗口后继续处理远征")
+                elif status == "window_missing" and (forced or self.bot.user_away()):
+                    log.info("看不到游戏窗口，试着还原窗口后继续处理远征")
                     blocked = False
                 else:
                     if status == "game_not_running":

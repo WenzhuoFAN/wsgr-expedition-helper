@@ -44,6 +44,8 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(form["extra_windows"], [])
         self.assertEqual((form["delay_min"], form["delay_max"]), (2.0, 12.0))
         self.assertFalse(form["menubar_countdown"])
+        self.assertTrue(form["background_clicks"])  # 没写就是在后台点击
+        self.assertFalse(form_from_config({"background_clicks": False})["background_clicks"])
 
     def test_config_form_round_trip(self):
         self.assertEqual(self.form["start_time"], "08:00")

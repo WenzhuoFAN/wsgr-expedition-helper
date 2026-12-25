@@ -255,6 +255,8 @@ class FakeController:
         self.enlarged = None  # 放大一行之后认到的整张结果；None 表示和整图认到的一样
         self.rereads = []
 
+    background, game_use = False, None
+    doing, idle_seconds, retry_background = Controller.doing, Controller.idle_seconds, Controller.retry_background
     unexpected = Controller.unexpected
     check_page = Controller.check_page
 

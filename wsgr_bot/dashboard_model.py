@@ -43,18 +43,19 @@ def _join(*parts: str) -> str:
 
 
 def describe_state(state: str, message: str = "", next_check: float | None = None, *, now: float,
-                   pausing: bool = False, dry_run: bool = False) -> StateView:
+                   pausing: bool = False, dry_run: bool = False, background: bool = False) -> StateView:
     """把运行状态翻译成总览页顶部的标题、说明、色调和图标。"""
-    view = _describe_state(state, message, next_check, now, pausing, dry_run)
+    view = _describe_state(state, message, next_check, now, pausing, dry_run, background)
     if dry_run and state in ("sleeping", "waiting_window", "blocked", "paused"):
         return replace(view, title=f"{view.title}（演练模式）")  # 免得忘了关，一直没有收取却看不出来
     return view
 
 
-def _describe_state(state, message, next_check, now, pausing, dry_run) -> StateView:
+def _describe_state(state, message, next_check, now, pausing, dry_run, background) -> StateView:
     if state == "running":
         detail = ("这一轮处理完就暂停" if pausing else
-                  "演练模式：只识别，不点击" if dry_run else "正在操作游戏窗口，请先别动鼠标")
+                  "演练模式：只识别，不点击" if dry_run else
+                  "在后台操作，可以照常用电脑，先别在游戏里点" if background else "正在操作游戏窗口，请先别动鼠标")
         title = "正在处理远征" if message in ("", "运行中") else message
         return StateView(title, detail, "active", "arrow.triangle.2.circlepath")
     if state == "sleeping":

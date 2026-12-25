@@ -3,6 +3,10 @@
 !/config.example.json
 /.config*
 
+# 录好的操作
+/recordings.json*
+/.recordings*
+
 # 运行日志、收益统计、截图和导出的收益表
 /logs/
 /tmp/

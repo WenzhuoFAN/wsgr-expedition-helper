@@ -25,7 +25,8 @@ try:
     )
 
     import gui
-    from wsgr_bot import calendar_ui, ui_kit, ui_pages
+    from wsgr_bot import calendar_ui, recordings_ui, ui_kit, ui_pages
+    from wsgr_bot.recording import Recording, Step
 except ImportError as exc:
     raise unittest.SkipTest(f"没有图形界面所需的依赖：{exc}")
 
@@ -1505,6 +1506,341 @@ class EarningsTests(GuiTestCase):
         self.assertEqual(self.alerts, ["导出失败"])
 
 
+class FakeRecorder:
+    """不监听真正的鼠标；每次点击由测试告诉它。"""
+
+    def __init__(self, ctl, on_change):
+        self.on_change, self.clicks, self.idle, self.note = on_change, 0, 0.0, ""
+        self.cancelled = self.listening = self.closed = self.watching = False
+        self.error = self.listen_error = None
+        self.win = types.SimpleNamespace(x=100, y=100, width=1051, height=820)
+
+    count = property(lambda self: self.clicks)
+
+    def prepare(self):
+        assert self.watching, "切到游戏之前就要开始监听"
+        if self.error:
+            raise self.error
+        self.listening = True
+
+    def listen(self):
+        if self.listen_error:
+            raise self.listen_error
+        self.watching = True
+
+    def click(self):
+        self.clicks += 1
+        self.on_change()
+
+    def idle_seconds(self):
+        return self.idle
+
+    def finish(self, name, *, abandoned=False):
+        self.close()
+        return Recording(name, (Step(1.0, 0.1, ((0.0, 5.0, 50.0),)),) * self.clicks, 1.0, (1051, 820), "home") \
+            if self.clicks else None
+
+    def close(self):
+        self.cancelled = self.closed = True
+        self.listening = False
+
+
+class FakePlayer:
+    """只记录收到的命令；进度由测试发出。"""
+
+    def __init__(self, recording, ctl, *, realistic, on_event):
+        self.recording, self.realistic, self.emit = recording, realistic, on_event
+        self.ctl, self.times, self.calls = types.SimpleNamespace(win=None), recording.times, []
+
+    start = lambda self: self.calls.append("start")
+    stop = lambda self: self.calls.append("stop")
+    join = lambda self, timeout: self.calls.append("join")
+
+    def end(self, result, message=""):
+        self.emit("end", {"result": result, "message": message})
+
+
+class RecordingTests(GuiTestCase):
+    def setUp(self):
+        self.recorders, self.players, self.threads, self.placed, self.notices = [], [], [], [], []
+        self.panel_shown = False
+        self.error = self.listen_error = None
+
+        def make_recorder(*args):
+            recorder = FakeRecorder(*args)
+            recorder.error, recorder.listen_error = self.error, self.listen_error
+            self.recorders.append(recorder)
+            return recorder
+
+        def make_player(*args, **kwargs):
+            self.players.append(FakePlayer(*args, **kwargs))
+            return self.players[-1]
+
+        def thread(target, **kwargs):
+            return types.SimpleNamespace(start=lambda: self.threads.append(target))
+
+        def place(panel, win, *, required):
+            self.placed.append(required)
+            self.panel_shown = True
+
+        notifier = types.SimpleNamespace(from_config=lambda cfg, logger: types.SimpleNamespace(
+            notify=lambda title, message, level: self.notices.append((title, level))))
+        for target, name, value in (
+            (gui, "Recorder", make_recorder), (gui, "Player", make_player), (gui, "Notifier", notifier),
+            (gui, "threading", types.SimpleNamespace(Thread=thread)),
+            (gui.TaskPanel, "place", place), (gui.TaskPanel, "hide", lambda panel: setattr(self, "panel_shown", False)),
+        ):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        super().setUp()
+        self.page = self.app.recordings_page
+
+    def record(self, clicks=2):
+        self.click(self.page.buttons["record"])
+        if self.threads:
+            self.threads.pop()()
+        for _ in range(clicks):
+            self.recorders[-1].click()
+        return self.recorders[-1]
+
+    def add(self, clicks=2):
+        self.record(clicks)
+        self.click(self.page.buttons["finish"])
+        return self.page.rows[0]
+
+    def play(self, row):
+        self.click(row.play)
+        return self.players[-1]
+
+    def buttons(self):
+        return [name for name, button in self.page.buttons.items() if not button.isHidden()]
+
+    def stored(self):
+        return json.loads((self.root / "recordings.json").read_text(encoding="utf-8"))
+
+    def status(self):
+        return self.page.title.stringValue(), self.page.detail.stringValue()
+
+    def test_record_then_name_it_and_set_the_count(self):
+        self.assertFalse(self.page.empty.superview().isHidden())
+        self.record(clicks=0)
+        self.assertEqual((self.buttons(), self.status()[0], self.placed), (["finish"], "正在录制", [True]))
+        self.recorders[0].click()
+        self.assertIn("已录 1 步", self.status()[1])
+        self.assertIn("已录 1 步", self.app.task_panel.detail.stringValue())
+        self.assertEqual((self.app.menu_task.title(), self.app.menu_task.isHidden()), ("结束录制：正在录制", False))
+        self.assertTrue(self.panel_shown)
+        self.click(self.page.buttons["finish"])
+        self.assertFalse(self.panel_shown)
+        self.assertEqual((self.buttons(), self.status()[0]), (["record"], "录好了 1 步"))
+        self.assertTrue(self.app.menu_task.isHidden())
+        self.assertTrue(self.page.empty.superview().isHidden())
+        row = self.page.rows[0]
+        self.assertIsNotNone(row.name.currentEditor())  # 直接就能打字起名
+        self.type(row.name, " 演习 ")
+        self.type(row.times, "12")
+        self.assertEqual([(item["name"], item["times"]) for item in self.stored()["recordings"]], [("演习", 12)])
+        self.type(row.times, "")  # 还没填完，先不存
+        self.assertEqual(self.stored()["recordings"][0]["times"], 12)
+
+    def test_recordings_are_still_there_after_reopening(self):
+        self.type(self.add().name, "早的")
+        self.type(self.add().name, "晚的")
+        self.toggle(self.page.realistic, False)
+        self.reopen()
+        page = self.app.recordings_page
+        self.assertEqual([row.name.stringValue() for row in page.rows], ["晚的", "早的"])
+        self.assertFalse(ui_kit.is_on(page.realistic))
+        self.assertIn("从港口开始", page.rows[0].recording.describe())
+
+    def test_play_uses_the_count_and_the_switch(self):
+        row = self.add()
+        self.assertTrue(ui_kit.is_on(self.page.realistic))  # 默认开着
+        row.times.setStringValue_("３")  # 没有离开输入框就点了「执行」
+        player = self.play(row)
+        self.assertEqual((player.times, player.realistic, player.calls), (3, True, ["start"]))
+        self.assertEqual(self.buttons(), ["stop"])
+        self.assertFalse(row.play.isEnabled() or row.remove.isEnabled())
+        player.ctl.win = object()
+        player.emit("progress", {"message": "第 1/3 次"})
+        self.assertIn("第 1/3 次", self.status()[1])
+        self.assertEqual((self.placed, self.panel_shown), ([True, False], True))
+        player.end("done", "共执行 3 次")
+        self.assertFalse(self.panel_shown)
+        self.assertEqual((self.buttons(), self.status()), (["record"], (f"「{row.recording.name}」执行完了", "共执行 3 次")))
+        self.assertTrue(row.play.isEnabled())
+        self.assertEqual(self.notices, [])  # 很快就做完了，你还在看着
+        self.toggle(self.page.realistic, False)
+        self.assertFalse(self.play(row).realistic)
+
+    def test_wrong_count_is_explained(self):
+        row = self.add()
+        for text in ("0", "abc", "", "1000", "1.5"):
+            row.times.setStringValue_(text)
+            self.click(row.play)
+        self.assertEqual((self.alerts, self.players), (["执行次数不对"] * 5, []))
+
+    def test_stop_playing(self):
+        player = self.play(self.add())
+        self.click(self.page.buttons["stop"])
+        self.assertEqual((player.calls, self.status()[0]), (["start", "stop"], "正在停止…"))
+        player.emit("progress", {"message": "第 1/1 次"})  # 停下之前发出的，不能把按钮变回来
+        self.assertEqual(self.status()[0], "正在停止…")
+        player.end("stopped", "已停止")
+        self.assertIn("已停止", self.status()[0])
+        self.assertEqual((self.buttons(), self.notices), (["record"], []))
+
+    def test_you_are_notified_when_it_fails_or_took_long(self):
+        row = self.add()
+        self.play(row).end("failed", "游戏断线了")
+        self.assertIn("没有执行完", self.status()[0])
+        player = self.play(row)
+        self.app.task_began -= gui.NOTIFY_AFTER_SECONDS + 1
+        player.end("done")
+        self.assertEqual([level for _, level in self.notices], ["warning", "info"])
+
+    def test_buttons_outside_the_page_finish_or_stop(self):
+        self.record()
+        self.click(self.app.task_panel.button)
+        self.assertEqual(self.status()[0], "录好了 2 步")
+        player = self.play(self.page.rows[0])
+        self.assertEqual(self.app.task_panel.button.title(), "停止")
+        self.app.press_task()
+        self.assertEqual(player.calls, ["start", "stop"])
+
+    def test_what_was_not_recorded_is_said_until_the_end(self):
+        recorder = self.record()
+        recorder.note = "滚轮不会录下"
+        recorder.on_change()
+        for detail in (self.page.detail, self.app.task_panel.detail):
+            self.assertIn("已录 2 步。滚轮不会录下", detail.stringValue())
+        self.assertEqual(self.page.status.tone, "warn")
+        self.click(self.page.buttons["finish"])
+        self.assertIn("滚轮不会录下", self.status()[1])
+        self.assertEqual((self.status()[0], self.page.status.tone), ("录好了 2 步", "warn"))
+
+    def test_nothing_recorded(self):
+        self.record(clicks=0)
+        self.click(self.page.buttons["finish"])
+        self.assertEqual((self.status()[0], self.page.rows), ("没有录到操作", []))
+        self.assertIn("标题栏", self.status()[1])
+        self.record(clicks=0).note = "切回游戏的那一下没有录"
+        self.click(self.page.buttons["finish"])
+        self.assertEqual(self.status(), ("没有录到操作", "切回游戏的那一下没有录"))
+        self.assertFalse((self.root / "recordings.json").exists())
+
+    def test_cancelled_while_waiting_for_the_guard(self):
+        self.click(self.page.buttons["record"])
+        first = self.recorders[0]
+        self.click(self.page.buttons["stop"])
+        self.assertTrue(first.cancelled)
+        self.assertEqual(self.buttons(), ["record"])
+        self.click(self.page.buttons["record"])
+        self.threads.pop(0)()  # 取消的那次这才准备好：不能当成新的这次
+        self.assertEqual((first.closed, first.listening, self.status()[0]), (True, False, "正在打开游戏…"))
+        self.threads.pop()()
+        self.assertTrue(self.recorders[1].listening)
+
+    def test_why_recording_did_not_start(self):
+        self.error = RuntimeError("游戏没有运行，先打开游戏再试")
+        self.record(clicks=0)
+        self.assertEqual((self.status(), self.buttons()), (("没有开始录制", "游戏没有运行，先打开游戏再试"), ["record"]))
+        self.assertTrue(self.recorders[0].closed)
+        self.error, self.listen_error = None, RuntimeError("系统没有允许监听鼠标")
+        self.assertTrue(self.record(clicks=0).closed)
+        self.assertEqual(self.status()[1], "系统没有允许监听鼠标")
+
+    def test_forgotten_recording_is_finished_and_kept(self):
+        recorder = self.record()
+        opened = list(self.opened)
+        recorder.idle = gui.RECORDING_IDLE_SECONDS - 1
+        self.app._tick()
+        self.assertTrue(recorder.listening)
+        recorder.idle += 2
+        self.app._tick()
+        self.assertEqual((len(self.page.rows), self.buttons(), self.opened), (1, ["record"], opened))  # 不弹窗口打扰
+        self.assertIn("10 分钟没有点游戏", self.status()[1])
+
+    def test_only_one_thing_at_a_time(self):
+        row = self.add()
+        self.record(clicks=0)
+        self.app.play_recording(row.recording, "1")
+        self.app.start_recording()
+        self.assertEqual((len(self.recorders), self.players), (2, []))
+
+    def test_permissions_and_dry_run(self):
+        row = self.add()
+        self.permissions["辅助功能"] = False
+        self.click(self.page.buttons["record"])
+        self.click(row.play)
+        self.assertEqual(self.alerts, ["缺少运行权限"] * 2)
+        self.permissions["辅助功能"] = True
+        self.app.dry_run = True
+        self.click(row.play)
+        self.assertEqual((self.alerts[2:], self.players, len(self.recorders)), (["演练模式开着"], [], 1))
+
+    def test_delete_asks_first(self):
+        self.add()
+        self.click(self.page.rows[0].remove)
+        self.assertEqual(len(self.page.rows), 1)
+        self.alert_answer = True
+        self.click(self.page.rows[0].remove)
+        self.assertEqual((self.page.rows, self.stored()["recordings"]), ([], []))
+        self.assertFalse(self.page.empty.superview().isHidden())
+
+    def test_quitting_keeps_what_was_recorded(self):
+        recorder = self.record()
+        self.app.shutdown()
+        self.assertTrue(recorder.closed)
+        self.assertEqual(len(self.stored()["recordings"]), 1)
+
+    def test_quitting_while_preparing(self):
+        self.click(self.page.buttons["record"])
+        self.app.shutdown()
+        self.threads.pop()()
+        self.assertEqual((self.recorders[0].closed, self.recorders[0].listening), (True, False))
+
+    def test_quitting_stops_playing(self):
+        player = self.play(self.add())
+        self.app.shutdown()
+        self.assertEqual(player.calls, ["start", "stop", "join"])
+
+    def test_quitting_does_not_open_the_game_once_the_guard_is_done(self):
+        """退出要等值守做完这一轮；这时还在排队的录制和执行也得取消，不然会把游戏切到最前面。"""
+        self.start()
+        self.click(self.page.buttons["record"])
+        self.assertEqual(self.app.prepare_to_quit(), kit.NSTerminateLater)
+        self.assertTrue(self.recorders[0].cancelled)
+        self.app.player = player = FakePlayer(Recording("", (), 1.0, (1, 1)), None, realistic=True, on_event=None)
+        self.app.task_action = "stop"
+        self.app.prepare_to_quit()
+        self.assertEqual(player.calls, ["stop"])
+
+    def test_failing_to_save_is_told(self):
+        with mock.patch.object(self.app.recordings, "save", side_effect=OSError("磁盘满了")):
+            self.add()
+        self.assertEqual((self.alerts, len(self.page.rows)), (["没有保存成功"], 1))
+
+
+class PanelPlaceTests(unittest.TestCase):
+    """小浮窗放在游戏窗口外面，不挡要点的地方。坐标以左下角为原点。"""
+    screen = kit.NSMakeRect(0, 0, 1920, 1000)
+
+    def test_first_free_side(self):
+        size, gap = recordings_ui.PANEL_SIZE, recordings_ui.PANEL_GAP
+        for name, window, expected in (
+            ("上", (400, 50, 1000, 800), (900 - size[0] / 2, 850 + gap)),
+            ("下", (400, 150, 1000, 840), (900 - size[0] / 2, 150 - gap - size[1])),
+            ("右", (0, 20, 1200, 960), (1200 + gap, 500 - size[1] / 2)),
+            ("左", (720, 20, 1200, 960), (720 - gap - size[0], 500 - size[1] / 2)),
+            ("放不下", (100, 0, 1700, 1000), None),
+            ("窗口有一半在屏幕外", (-600, 50, 1000, 800), (0, 850 + gap)),
+        ):
+            with self.subTest(name):
+                self.assertEqual(recordings_ui.panel_origin(kit.NSMakeRect(*window), self.screen), expected)
+
+
 class QuitTests(GuiTestCase):
     def setUp(self):
         super().setUp()
@@ -1557,6 +1893,13 @@ class QuitTests(GuiTestCase):
         self.assertEqual(self.quit(), kit.NSTerminateLater)
         self.fire_after(self.timers[-1], 30)
         self.assertEqual(self.replies, [])
+
+    def test_quitting_after_the_settings_could_not_be_read(self):
+        self.config_path.write_text("{", encoding="utf-8")
+        broken = gui.Assistant(self.delegate)
+        with self.assertRaises(Exception):
+            broken.launch()
+        broken.shutdown()
 
     def test_an_error_while_quitting_does_not_keep_the_app_open(self):
         with mock.patch.object(self.app, "prepare_to_quit", side_effect=RuntimeError):

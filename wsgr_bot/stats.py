@@ -160,6 +160,34 @@ def render_summary_log(days: dict[str, dict]) -> str:
     return header + "\n".join(lines) + "\n"
 
 
+def atomic_write_text(target: Path, content: str) -> None:
+    """同目录临时文件 + fsync + os.replace 原子写入文本。"""
+    parent = target.parent
+    parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=parent,
+            prefix=f".{target.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, target)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
 class StatsStore:
     """按天记录远征统计的线程安全存储，JSON 原子落盘。"""
 
@@ -225,43 +253,15 @@ class StatsStore:
             if day is None or day < cutoff:
                 del self._days[key]
 
-    @staticmethod
-    def _atomic_write_text(target: Path, content: str) -> None:
-        """同目录临时文件 + fsync + os.replace 原子写入文本。"""
-        parent = target.parent
-        parent.mkdir(parents=True, exist_ok=True)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=parent,
-                prefix=f".{target.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as tmp:
-                tmp_path = Path(tmp.name)
-                tmp.write(content)
-                tmp.flush()
-                os.fsync(tmp.fileno())
-            os.replace(tmp_path, target)
-            tmp_path = None
-        finally:
-            if tmp_path is not None:
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-
     def _write_summary_log_locked(self, log_path: Path) -> Path:
         target = Path(log_path)
-        self._atomic_write_text(target, render_summary_log(self._days))
+        atomic_write_text(target, render_summary_log(self._days))
         return target
 
     def _save_locked(self, today: date) -> None:
         self._prune_locked(today)
         payload = json.dumps(self._days, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
-        self._atomic_write_text(self.path, payload)
+        atomic_write_text(self.path, payload)
         if self.summary_log_path is not None:
             try:
                 self._write_summary_log_locked(self.summary_log_path)

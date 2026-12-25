@@ -34,7 +34,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from . import human
+from . import human, inputs
 from .bot import DANGER_TEXT, NORMAL_PAGES, ExpeditionBot, SafetyStop, TransientBlock, UserBusy
 from .notify import Notifier, validate_webhook_url
 from .parse import PAGE_NAMES
@@ -417,8 +417,10 @@ class Runner:
             bot._record_collect(settlement.summary, settlement.event_id)
 
     def _run_round(self, forced: bool) -> int | None:
-        """处理一轮；用户主动要求立即检查时不等空闲。"""
+        """处理一轮；用户主动要求立即检查时不等空闲。正在录制或执行录好的操作时让开，过几分钟再来。"""
         bot = self.bot
+        if not inputs.hands.acquire(blocking=False):
+            raise UserBusy("正在录制或执行录好的操作，先不收远征。")
         idle_needed = bot.idle_needed
         if forced:
             bot.idle_needed = 0
@@ -430,6 +432,7 @@ class Runner:
             raise
         finally:
             bot.idle_needed = idle_needed
+            inputs.hands.release()
 
     def _next_wait(self, remaining: int | None) -> float:
         lo, hi = (float(v) * 60 for v in self.cfg.get("collect_delay_minutes", [2, 12]))
@@ -511,7 +514,7 @@ class Runner:
                 if not self._sleep(start - time.time(), respect_window=False):
                     break
                 continue
-            if blocked:
+            if blocked and not inputs.hands.locked():  # 正在录制或执行时，画面是用户自己点出来的，不能拿来判断
                 if forced:
                     self._backoff_idx = 0  # 用户刚处理过，重新从较短的间隔开始等
                 # 受阻恢复期：只读探测，绝不激活窗口、取消最小化或点击

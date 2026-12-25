@@ -60,12 +60,24 @@ def think(rng: random.Random = _rng):
         time.sleep(rng.lognormvariate(-0.6, 0.35))
 
 
-def glide(start, end, rng: random.Random = _rng):
-    """沿弧线把鼠标移到 end 附近（最后一步由 inputs.click 精确移动并核验）。"""
+def glide(start, end, rng: random.Random = _rng, *, watch: bool = False):
+    """沿弧线把鼠标移到 end 附近（最后一步由 inputs.click 精确移动并核验）。
+
+    每一步都会重新放置光标，用户途中动一下鼠标，过后就看不出来了。watch 为真时边移边看，动了就抛出 inputs.UserMoved。
+    """
     import Quartz
-    from . import permissions
+    from . import inputs, permissions
+    from .window import on_screen
     permissions.require(permissions.input_status())
+    spots = [start]  # 光标到过的位置；系统更新光标有延迟
     for x, y in bezier_points(start, end, rng)[:-1]:
+        if watch:
+            if not on_screen(x, y):
+                continue  # 弧线拐出了屏幕，光标到不了
+            cursor = inputs.cursor_pos()
+            if not any(inputs.near(cursor, spot) for spot in reversed(spots)):
+                raise inputs.UserMoved("你动了鼠标")
+            spots.append((x, y))
         ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (x, y),
                                             Quartz.kCGMouseButtonLeft)
         if ev is None:

@@ -5,6 +5,7 @@ from collections.abc import Callable
 import math
 import random
 import subprocess
+import threading
 import time
 
 import AppKit
@@ -12,6 +13,9 @@ import Quartz
 from . import permissions
 
 
+# 谁拿着鼠标：值守的一轮、录制、执行录好的操作，同一时间只能有一个
+hands = threading.Lock()
+WATCH_HOLD_SECONDS = 0.3  # 按住这么久以上，途中就看着光标：你动了鼠标就松开
 _last_post = -math.inf  # 本程序最后一次动鼠标的时刻（human.glide 直接发事件，紧跟着的 click 会更新这里）
 _mark: tuple[float, float] | None = None  # 光标应该在的位置：一轮开始时在哪里，之后是本程序最后放下它的地方
 
@@ -55,9 +59,13 @@ class ClickCancelled(RuntimeError):
     """按下鼠标之前就取消了，点击没有发出。"""
 
 
-def near(point, target) -> bool:
-    """按屏幕点比较，容许坐标取整。无效的坐标必须视为不匹配。"""
-    return math.dist(point, target) <= 1.5
+class UserMoved(RuntimeError):
+    """移动或按住鼠标的途中，用户动了鼠标。按着的已经松开。"""
+
+
+def near(point, target, distance: float = 1.5) -> bool:
+    """按屏幕点比较，默认只容许坐标取整。无效的坐标必须视为不匹配。"""
+    return math.dist(point, target) <= distance
 
 
 def move(x: float, y: float):
@@ -79,6 +87,16 @@ def click(x: float, y: float, jitter: float = 3.0, *,
           before_down: Callable[[], None] | None = None):
     x += random.uniform(-jitter, jitter)
     y += random.uniform(-jitter, jitter)
+    press([(0.0, x, y)], random.uniform(0.06, 0.12), before_down=before_down)
+
+
+def press(path, hold: float, *, before_down: Callable[[], None] | None = None):
+    """在 path 的第一个位置按下，依次拖到后面的位置，按住 hold 秒后松开。path 每一项是（按下后多久, x, y）。
+
+    长按和拖动的途中用户动了鼠标，就松开并抛出 UserMoved：松开时光标会回到该在的位置，过后就看不出来了。
+    """
+    global _mark
+    (_, x, y), *drags = path
     move(x, y)
     if before_down:
         before_down()
@@ -91,10 +109,36 @@ def click(x: float, y: float, jitter: float = 3.0, *,
     if up is None:
         raise RuntimeError("无法创建鼠标释放事件，已取消点击。")
     _post(down)
+    began = time.monotonic()
+    spots = [(x, y)]  # 光标到过的位置；系统更新光标有延迟，在其中任何一处都算没人动
+
+    def wait(seconds):
+        if hold < WATCH_HOLD_SECONDS:
+            time.sleep(max(0.0, began + seconds - time.monotonic()))
+            return
+        while (left := began + seconds - time.monotonic()) > 0:
+            time.sleep(min(left, 0.05))
+            cursor = cursor_pos()
+            if not any(near(cursor, spot, 3.0) for spot in reversed(spots)):
+                raise UserMoved("你动了鼠标")
+
     try:
-        time.sleep(random.uniform(0.06, 0.12))
+        for at, next_x, next_y in drags:
+            wait(at)
+            _post(Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDragged, (next_x, next_y),
+                                                 Quartz.kCGMouseButtonLeft))
+            _mark = x, y = next_x, next_y
+            spots.append(_mark)
+        wait(hold)
     finally:
+        if drags:
+            Quartz.CGEventSetLocation(up, (x, y))
         _post(up)
+    if drags:  # 等光标跟上最后一步，不然紧接着看会以为是用户动的
+        for _ in range(5):
+            if near(cursor_pos(), (x, y)):
+                break
+            time.sleep(0.025)
 
 
 def scroll(x: float, y: float, lines: int):

@@ -103,9 +103,13 @@ def _is_system_overlay(info, cache: dict) -> bool:
     return False
 
 
+def on_screen(x: float, y: float) -> bool:
+    return bool(Quartz.CGGetDisplaysWithPoint((x, y), 1, None, None)[2])
+
+
 def verify_target(win: GameWindow, x: float, y: float) -> None:
     """核实坐标在屏幕上，并且按窗口从前往后的顺序仍属于刚截取的窗口。"""
-    if not Quartz.CGGetDisplaysWithPoint((x, y), 1, None, None)[2]:
+    if not on_screen(x, y):
         raise CaptureError("要点的按钮在屏幕外面，请把整个游戏窗口移到屏幕里。")
     opts = Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements
     cache: dict = {}

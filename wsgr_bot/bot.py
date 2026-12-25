@@ -61,6 +61,7 @@ from .stats import format_daily_summary
 from .window import CaptureError, capture, find_game_window, verify_target
 
 log = logging.getLogger("wsgr")
+DEFAULT_BUNDLE_ID = "com.moefantasy.zhanjianshaonv"
 SHOT_PRUNE_INTERVAL = 60.0  # 秒
 RELAUNCH_COOLDOWN_SECONDS = 300.0
 HANDS_OFF_SECONDS = 5.0  # 鼠标键盘静止这么久，才算用户停手
@@ -407,14 +408,14 @@ class Controller:
             log.debug("读不到当前的前台应用：%s", e)
 
     # ----- 分清是用户在操作，还是画面真的出了问题 -----
-    def user_touched(self) -> bool:
+    def user_touched(self, slack: float = 0.5) -> bool:
         """我们上次动鼠标（或这一轮开始）之后，用户碰过鼠标键盘没有。
 
         动鼠标马上就能从光标位置看出来。只按键盘或原地点击时要看系统的空闲时间：
-        自己的点击也会刷新它，所以要和自己最后一次动鼠标的时刻比较，留半秒余量。
+        自己的点击也会刷新它，所以要和自己最后一次动鼠标的时刻比较，留 slack 秒余量。
         """
         ours = min(inputs.seconds_since_post(), time.monotonic() - self._round_began)
-        return inputs.cursor_moved() or user_idle_seconds() < ours - 0.5
+        return inputs.cursor_moved() or user_idle_seconds() < ours - slack
 
     def user_active(self) -> bool:
         """用户此刻正在用电脑。"""
@@ -631,7 +632,7 @@ class ExpeditionBot:
         if not self.exps:
             raise ValueError("config.json 里没有配置远征。")
         self.idle_needed = float(cfg.get("require_user_idle_seconds", 60))
-        self.ctl = Controller(cfg.get("bundle_id", "com.moefantasy.zhanjianshaonv"),
+        self.ctl = Controller(cfg.get("bundle_id", DEFAULT_BUNDLE_ID),
                               dry_run, base / "logs" / "shots",
                               can_act=lambda: can_act() and self._user_idle(),
                               retention_hours=parse_retention_hours(cfg.get("retention_hours")),

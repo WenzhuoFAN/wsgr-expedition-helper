@@ -20,15 +20,19 @@ from Foundation import (
 from PyObjCTools import AppHelper
 
 from wsgr_bot import autostart, permissions
+from wsgr_bot.bot import DEFAULT_BUNDLE_ID, Controller
 from wsgr_bot.calendar_ui import EarningsPage
 from wsgr_bot.dashboard_model import (
-    LogEntry, MissionDurations, available_actions, current_status, describe_fleet, describe_state, next_return_text,
+    LogEntry, MissionDurations, StateView, available_actions, current_status, describe_fleet, describe_state, next_return_text,
     parse_log_text, recent_bars,
 )
 from wsgr_bot.gui_model import (
     build_schedule, config_from_form, describe_row, form_from_config, format_status_line, window_fields,
 )
 from wsgr_bot.notify import Notifier, validate_webhook_url
+from wsgr_bot.recorder import Player, Recorder
+from wsgr_bot.recording import Recording, RecordingStore, parse_times
+from wsgr_bot.recordings_ui import IDLE as TASK_IDLE, RecordingsPage, TaskPanel
 from wsgr_bot.retention import (
     RetentionFileHandler,
     cleanup_logs,
@@ -53,6 +57,7 @@ QUIT_WAIT_SECONDS = 60  # 退出时最多等正在处理的一轮这么久；一
 PAGES = (
     ("overview", "总览", "square.grid.2x2"),
     ("expedition", "远征设置", "sailboat"),
+    ("recordings", "操作录制", "record.circle"),
     ("automation", "值守与通知", "bell"),
     ("earnings", "收益", "chart.bar"),
     ("log", "日志", "list.bullet.rectangle"),
@@ -62,6 +67,8 @@ EXIT_MESSAGES = {
     EXIT_SAFETY: "安全停止，请到「日志」页查看原因",
 }
 CHECKING_TEXT = "马上检查…"
+RECORDING_IDLE_SECONDS = 10 * 60  # 录制时这么久没点过，当作忘了结束：录制期间不收远征，不能一直占着
+NOTIFY_AFTER_SECONDS = 60  # 执行了这么久才做完，你可能已经走开了，发个通知
 log = logging.getLogger("wsgr_gui")
 
 
@@ -163,6 +170,9 @@ class Assistant:
         self.closing = False
         self.quitting = False
         self.testing_notify = False
+        self.recorder: Recorder | None = None  # 正在录制（或准备录制）
+        self.player: Player | None = None  # 正在执行录好的操作
+        self.task_action = "record"  # 「操作录制」页现在显示哪个按钮：record / finish / stop
         self.timers = []
         self.status_item = None
 
@@ -179,10 +189,13 @@ class Assistant:
         except OSError:
             log.debug("无法更新每日汇总日志", exc_info=True)
         self.durations = MissionDurations()
+        self.recordings = RecordingStore(PROJECT_DIR / "recordings.json")
         self._build_window()
         self._build_main_menu()
         self._build_status_bar()
         self._load_form()
+        self.recordings_page.load()
+        self._show_task(TASK_IDLE, "record")
         self._load_log_history()
         log.addHandler(PageLogHandler(self._append_log))
         self._refresh_stats()
@@ -218,12 +231,14 @@ class Assistant:
 
         self.overview = OverviewPage(self)
         self.expedition = ExpeditionPage(self)
+        self.recordings_page = RecordingsPage(self)
+        self.task_panel = TaskPanel(self.press_task)
         self.automation = AutomationPage(self)
         self.earnings = EarningsPage(self.stats_store, self.open_summary_log)
         self.log_page = LogPage(self)
         self.save_bar = SaveBar(self)
-        self.pages = {"overview": self.overview, "expedition": self.expedition, "automation": self.automation,
-                      "earnings": self.earnings, "log": self.log_page}
+        self.pages = {"overview": self.overview, "expedition": self.expedition, "recordings": self.recordings_page,
+                      "automation": self.automation, "earnings": self.earnings, "log": self.log_page}
         host = kit.NSView.alloc().init()
         for page in self.pages.values():
             pin(page.view, host)
@@ -306,10 +321,11 @@ class Assistant:
         self.menu_stats = menu_item("")
         self.menu_fleets = {row["fleet"]: menu_item("") for row in form_from_config(self.base_cfg)["rows"]}
         self.menu_actions = self._run_items()
+        self.menu_task = menu_item("停止", self.press_task)
         line = kit.NSMenuItem.separatorItem
         menu = kit.NSMenu.alloc().init()
         for item in (
-            self.menu_state, self.menu_stats, line(), *self.menu_fleets.values(), line(), *self.menu_actions.values(),
+            self.menu_task, self.menu_state, self.menu_stats, line(), *self.menu_fleets.values(), line(), *self.menu_actions.values(),
             line(), menu_item("打开主窗口", self.show_window), menu_item("查看收益…", self.show_earnings), line(),
             menu_item("退出远征助手", self.quit),
         ):
@@ -478,10 +494,7 @@ class Assistant:
             self.show_window()
             show_alert("无法开始", "设置里有一项填写不对，改好后再开始。具体原因见窗口底部的提示。")
             return
-        missing = self._missing_permissions()
-        if missing and not self.dry_run:
-            if show_alert("缺少运行权限", f"还没有获得：{'、'.join(missing)}。", confirm="立即申请权限"):
-                self.request_permissions()
+        if not self.dry_run and not self._permitted():
             return
         token = object()
 
@@ -572,6 +585,165 @@ class Assistant:
         elif kind == "log":
             self._append_log(data)
 
+    # ----- 录制与执行 -----
+    def _game(self) -> Controller:
+        return Controller(self.base_cfg.get("bundle_id", DEFAULT_BUNDLE_ID), False, PROJECT_DIR / "logs" / "shots")
+
+    def _show_task(self, view: StateView, action: str, *, enabled: bool = True):
+        self.task_action = action
+        self.recordings_page.show(view, action, enabled=enabled)
+        text = "结束录制" if action == "finish" else "停止"
+        self.task_panel.show(view, text)
+        self.menu_task.setTitle_(f"{text}：{view.title}")
+        self.menu_task.setHidden_(action == "record")
+
+    def _end_task(self, view: StateView):
+        self.recorder = self.player = None
+        self.task_panel.hide()
+        self._show_task(view, "record")
+
+    def press_task(self):
+        """小浮窗和菜单栏里的按钮。"""
+        if self.task_action == "finish":
+            self.finish_recording()
+        else:
+            self.stop_task()
+
+    def stop_task(self):
+        if self.player is not None:
+            self.player.stop()
+            self._show_task(StateView("正在停止…", "", "active", "stop.circle"), "stop", enabled=False)
+        elif self.recorder is not None:  # 还在准备；后台准备完会自己收尾
+            self.recorder.cancelled = True
+            self._end_task(TASK_IDLE)
+
+    def start_recording(self):
+        if self.recorder is not None or self.player is not None or not self._permitted():
+            return
+        recorder = self.recorder = Recorder(self._game(), self._recording_changed)
+        self._show_task(StateView("正在打开游戏…", "值守正在处理远征的话，要等这一轮做完", "active", "hourglass"), "stop")
+        try:
+            recorder.listen()
+        except Exception as exc:
+            self._recording_ready(recorder, str(exc))
+            return
+
+        def worker():
+            error = ""
+            try:
+                recorder.prepare()
+            except Exception as exc:
+                error = str(exc) or type(exc).__name__
+            AppHelper.callAfter(self._recording_ready, recorder, error)
+
+        threading.Thread(target=worker, name="wsgr-prepare-recording", daemon=True).start()
+
+    @guarded
+    def _recording_ready(self, recorder: Recorder, error: str):
+        if self.closing or recorder is not self.recorder:
+            recorder.close()
+            return
+        if error:
+            recorder.close()
+            log.warning("没有开始录制：%s", error)
+            self._end_task(StateView("没有开始录制", error, "warn", "exclamationmark.triangle.fill"))
+            return
+        log.info("开始录制操作")
+        self._recording_changed()
+        self.task_panel.place(recorder.win, required=True)
+
+    def _recording_changed(self):
+        recorder = self.recorder
+        detail = f"已录 {recorder.count} 步，点完后点「结束录制」" if recorder.count else "照平时那样点游戏"
+        if recorder.note:
+            detail = f"已录 {recorder.count} 步。{recorder.note}"
+        self._show_task(StateView("正在录制", detail, "warn" if recorder.note else "active", "record.circle.fill"), "finish")
+
+    def finish_recording(self, *, abandoned: bool = False):
+        if self.recorder is None or not self.recorder.listening:
+            return
+        note = self.recorder.note
+        recording = self.recorder.finish(self.recordings.new_name(), abandoned=abandoned)
+        if recording is None:
+            log.info("录制结束，没有录到操作")
+            self._end_task(StateView("没有录到操作", note or "只录游戏画面里的点击，标题栏和别的窗口不算",
+                                     "warn" if note else "idle", "record.circle"))
+            return
+        self.recordings.items.insert(0, recording)
+        self.save_recordings()
+        self.recordings_page.load()
+        log.info("录好了「%s」：%s", recording.name, recording.describe())
+        why = f"{RECORDING_IDLE_SECONDS // 60} 分钟没有点游戏，已自动结束录制。" if abandoned else ""
+        if note:
+            why += f"注意：{note}。"
+        self._end_task(StateView(f"录好了 {len(recording.steps)} 步", f"{why}在下面起个名字，填好次数就可以执行",
+                                 "warn" if note else "ok",
+                                 "exclamationmark.triangle.fill" if note else "checkmark.circle.fill"))
+        if not abandoned:
+            self.sidebar.select("recordings")
+            self.show_window()
+            self.window.makeFirstResponder_(self.recordings_page.rows[0].name)
+
+    def play_recording(self, recording: Recording, times: str):
+        if self.recorder is not None or self.player is not None:
+            return
+        try:
+            recording.times = parse_times(times)
+        except ValueError as exc:
+            show_alert("执行次数不对", f"{exc}。")
+            return
+        if self.dry_run:
+            show_alert("演练模式开着", "演练模式只识别画面、不点击。先在「远征设置」里关掉，再执行录好的操作。")
+            return
+        if not self._permitted():
+            return
+
+        def on_event(kind, data):
+            AppHelper.callAfter(self._receive_task_event, player, kind, data)
+
+        player = Player(recording, self._game(), realistic=self.recordings.realistic, on_event=on_event)
+        self.player, self.task_name, self.task_began = player, recording.name or "未命名", time.monotonic()
+        log.info("开始执行「%s」，共 %d 次", self.task_name, recording.times)
+        self._show_task(StateView(f"正在执行「{self.task_name}」", "", "active", "play.circle.fill"), "stop")
+        player.start()
+
+    @guarded
+    def _receive_task_event(self, player: Player, kind: str, data: dict):
+        if self.closing or player is not self.player:
+            return
+        name, message = self.task_name, data["message"]
+        if kind == "progress":
+            if not self.recordings_page.buttons["stop"].isEnabled():  # 已经点了「停止」
+                return
+            self._show_task(StateView(f"正在执行「{name}」", message, "active", "play.circle.fill"), "stop")
+            if player.ctl.win is not None:
+                self.task_panel.place(player.ctl.win, required=False)
+            return
+        result = data["result"]
+        title, tone, image = {
+            "done": (f"「{name}」执行完了", "ok", "checkmark.circle.fill"),
+            "stopped": (f"「{name}」已停止", "idle", "stop.circle"),
+            "failed": (f"「{name}」没有执行完", "warn", "exclamationmark.triangle.fill"),
+        }[result]
+        log.log(logging.WARNING if result == "failed" else logging.INFO, "%s：%s", title, message)
+        self._end_task(StateView(title, message, tone, image))
+        if result == "failed" or (result == "done" and time.monotonic() - self.task_began > NOTIFY_AFTER_SECONDS):
+            Notifier.from_config(self.base_cfg, logger=log).notify(
+                title, message, level="warning" if result == "failed" else "info")
+
+    def delete_recording(self, recording: Recording):
+        if show_alert(f"删除「{recording.name or '未命名'}」？", "删除后不能恢复。", confirm="删除"):
+            self.recordings.items.remove(recording)
+            self.save_recordings()
+            self.recordings_page.load()
+
+    def save_recordings(self):
+        try:
+            self.recordings.save()
+        except OSError as exc:
+            log.warning("录好的操作没有保存成功：%s", exc)
+            show_alert("没有保存成功", str(exc))
+
     # ----- 刷新界面 -----
     def _set_state(self, state, message="", next_check=None):
         self.state, self.message, self.next_check = state, message, next_check
@@ -580,6 +752,9 @@ class Assistant:
     def _tick(self):
         if self.runner is not None and not self.runner.is_running():
             self._finish_run()
+        if self.recorder is not None and self.recorder.listening \
+                and self.recorder.idle_seconds() > RECORDING_IDLE_SECONDS:
+            self.finish_recording(abandoned=True)
         if date.today() != self.today:
             self._refresh_stats()  # 过了零点，「今天」要重新从零算
             self.log_page.refresh()
@@ -653,6 +828,13 @@ class Assistant:
     def _missing_permissions(self) -> list[str]:
         return [name for name, allowed in self.refresh_permissions().items() if allowed is not True]
 
+    def _permitted(self) -> bool:
+        """能不能操作游戏；缺权限时问要不要马上申请。"""
+        missing = self._missing_permissions()
+        if missing and show_alert("缺少运行权限", f"还没有获得：{'、'.join(missing)}。", confirm="立即申请权限"):
+            self.request_permissions()
+        return not missing
+
     def request_permissions(self):
         result = permissions.request_missing_permissions()
         self.refresh_permissions(result["status"])
@@ -714,6 +896,8 @@ class Assistant:
     def prepare_to_quit(self) -> int:
         """停下后台再退出。正在处理远征时，等已经点开的收取走完，免得把游戏留在结算页。"""
         self.quitting = True
+        if self.task_action == "stop":  # 不然等值守这一轮做完，它又会把游戏切到最前面
+            self.stop_task()
         runner = self.runner
         if runner is None or not runner.is_running():
             return kit.NSTerminateNow
@@ -731,9 +915,16 @@ class Assistant:
     def shutdown(self):
         if self.closing:
             return
+        self.finish_recording(abandoned=True)  # 正在录的留下来
         self.closing = self.quitting = True
         for timer in self.timers:
             timer.invalidate()
+        if self.recorder is not None:
+            self.recorder.cancelled = True
+        if self.player is not None:
+            self.task_panel.hide()
+            self.player.stop()
+            self.player.join(30.0)  # 平时马上就停；正按着鼠标时要等它松开
         if self.runner is not None:
             self.runner.stop()
             self.runner.join(1.0)

@@ -477,6 +477,42 @@ class RunnerControlTests(unittest.TestCase):
                 self.assertEqual(self.runner.run(), code)
                 self.assertEqual(FakeBot.records, ["收取-1"])
 
+    def test_waits_while_recorded_clicks_are_running(self):
+        hands = runner_mod.inputs.hands
+        self.make()
+        hands.acquire()
+        self.addCleanup(lambda: hands.locked() and hands.release())
+        self.clock.at(400, hands.release)
+        FakeBot.script = [lambda bot: self.assertTrue(hands.locked()) or 3600]
+        self.run_until(1200)
+        self.assertEqual(len(self.round_times()), 1)
+        self.assertGreaterEqual(self.round_times()[0], 400)
+        self.assertFalse(hands.locked())
+        self.assertTrue(any("正在录制或执行录好的操作" in data.get("message", "") for _, _, data in self.events))
+        self.assertEqual(self.runner.notifier.calls, [])
+
+    def test_screens_from_recorded_clicks_do_not_stop_the_guard(self):
+        """受阻等待时也看画面，但执行录好的操作时那是用户让点出来的：打一仗出现「返航」不能当成危险画面停掉。"""
+        hands = runner_mod.inputs.hands
+        self.make()
+        FakeBot.page = "danger"
+        self.addCleanup(lambda: hands.locked() and hands.release())
+        original = self.runner._run_round
+
+        def run_round(forced):
+            try:
+                return original(forced)
+            except TransientBlock:
+                hands.acquire()  # 这一轮刚让开，就开始执行录好的操作
+                raise
+
+        FakeBot.script = [TransientBlock("unknown_screen", "认不出的画面")]
+        self.runner._run_round = run_round
+        self.clock.at(3000, lambda: (setattr(FakeBot, "page", "home"), hands.release()))
+        self.run_until(6000)
+        self.assertGreater(len(self.round_times()), 1)
+        self.assertGreaterEqual(self.round_times()[1], 3000)
+
     # ----- 出错与停止 -----
     def test_unexpected_error_counts_as_a_failed_round(self):
         self.make(base_cfg(retry_after_error_minutes=1, max_consecutive_errors=2))

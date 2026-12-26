@@ -187,6 +187,28 @@ class BackgroundRoundTests(GuardCase):
                     self.bot.run_once()
                 self.assertEqual((self.texts(), desk.moves), (taps, []))
 
+    def test_round_between_two_runs_does_not_wait_but_still_gives_way(self):
+        """执行录好的操作时让出来的一轮：你刚碰过游戏也马上开始；收到一半你去操作游戏、把它最小化了，照样让开。"""
+        self.desk.switch(GAME)
+        self.desk.switch(CHROME)
+        self.bot.lent = True
+        self.assertEqual(self.bot.run_once(), 7199)
+        self.assertEqual((self.texts(), self.desk.moves), (WHOLE_ROUND, []))
+        for how in ("去操作游戏", "最小化"):
+            with self.subTest(how=how):
+                self.setUp()
+                desk, self.bot.lent = self.desk, True
+
+                def on_tap():
+                    if how == "最小化":
+                        desk.win = None
+                    else:
+                        desk.switch(GAME)
+                desk.on_tap = on_tap
+                with self.assertRaises(bot_mod.TransientBlock if how == "最小化" else bot_mod.UserBusy):
+                    self.bot.run_once()
+                self.assertEqual((self.texts(), desk.moves, desk.commands), (["出征"], [], []))
+
     def test_check_now_does_not_wait(self):
         self.desk.switch(GAME)
         self.bot.idle_needed = 0

@@ -795,6 +795,7 @@ class ExpeditionBot:
         if not self.exps:
             raise ValueError("config.json 里没有配置远征。")
         self.idle_needed = float(cfg.get("require_user_idle_seconds", 60))
+        self.lent = False  # 这一轮是执行录好的操作时让出来的：不用先等用户停手
         self.ctl = Controller(cfg.get("bundle_id", DEFAULT_BUNDLE_ID),
                               dry_run, base / "logs" / "shots",
                               can_act=lambda: can_act() and self._user_idle(),
@@ -1488,7 +1489,7 @@ class ExpeditionBot:
         if not c.dry_run:
             permissions.require(permissions.screen_status() | permissions.input_status())
             idle = c.idle_seconds()
-            if idle < self.idle_needed:
+            if idle < self.idle_needed and not self.lent:
                 raise UserBusy(f"你正在{c.doing}（{idle:.0f}s 前有操作），稍后再试。")
         self._round_started = True
         c.yield_to_user = self.idle_needed > 0

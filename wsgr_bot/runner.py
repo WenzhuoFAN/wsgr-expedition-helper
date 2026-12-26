@@ -181,6 +181,7 @@ class Runner:
         self._control = threading.Lock()  # 保护下面三项：界面线程写，运行线程读
         self._pause_until: float | None = None  # unix 时间；inf 表示直到手动恢复
         self._check_requested = False
+        self._check_postponed = False  # 要求立即检查时正在执行录好的操作，等它让出来再查；只有运行线程用
         self._pending_config: tuple[dict, Schedule, bool] | None = None
         self._last_state: dict = {"state": "running", "message": "", "next_check": None}
         self._awake: subprocess.Popen | None = None
@@ -295,6 +296,7 @@ class Runner:
     def _hold_while_paused(self) -> bool:
         """暂停期间停在这里；返回是否真的停过。恢复后重新显示暂停前的状态。"""
         shown: float | None = None
+        wanted = inputs.hands.wanted.is_set()
         while not self._stop.is_set():
             now = time.time()
             with self._control:
@@ -305,6 +307,8 @@ class Runner:
                 break
             if until != shown:
                 shown = until
+                inputs.hands.wanted.clear()
+                self._check_postponed = False
                 forever = until == float("inf")
                 log.info("已暂停，%s", "等待手动恢复" if forever else
                          f"{datetime.fromtimestamp(until):%m-%d %H:%M} 自动恢复")
@@ -315,6 +319,8 @@ class Runner:
             return False
         if not self._stop.is_set():
             log.info("已恢复运行")
+            if wanted:
+                inputs.hands.wanted.set()
             self._emit("state", dict(self._last_state))
         return True
 
@@ -384,7 +390,7 @@ class Runner:
             log.debug("清理旧日志/截图时出错：%s", stats["errors"])
 
     def _sleep(self, seconds: float, respect_window: bool = True) -> bool:
-        """可被 stop() 打断的睡眠，被打断返回 False。暂停、立即检查和换配置也在这里响应。"""
+        """可被 stop() 打断的睡眠，被打断返回 False。暂停、立即检查、换配置，以及执行录好的操作时让出来，也在这里响应。"""
         target = time.time() + max(0.0, seconds)
         deadline = self._clip_to_window(target) if respect_window else target
         while not self._stop.is_set():
@@ -399,6 +405,9 @@ class Runner:
             with self._control:
                 if self._check_requested:
                     return True
+            hands = inputs.hands
+            if hands.wanted.is_set() and hands.offered.is_set() and not hands.locked():
+                return True
             left = deadline - time.time()
             if left <= 0:
                 return True
@@ -426,13 +435,23 @@ class Runner:
             bot._record_collect(settlement.summary, settlement.event_id)
 
     def _run_round(self, forced: bool) -> int | None:
-        """处理一轮；用户主动要求立即检查时不等空闲。正在录制或执行录好的操作时让开，过几分钟再来。"""
-        bot = self.bot
-        if not inputs.hands.acquire(blocking=False):
-            raise UserBusy("正在录制或执行录好的操作，先不收远征。")
+        """处理一轮；用户主动要求立即检查时不等空闲。
+
+        正在录制或执行录好的操作时让开，过几分钟再来。重复执行的，做完一次会让出来，那时马上去收：
+        游戏本来就正在后台点着，后台收取也就不用先等用户停手；收到一半用户来操作游戏，照样让开。
+        """
+        bot, hands = self.bot, inputs.hands
+        offered = hands.offered.is_set()
+        if not hands.acquire(blocking=False):
+            hands.wanted.set()
+            self._check_postponed = self._check_postponed or forced
+            raise UserBusy("正在执行录好的操作，做完这一次就去收远征。" if hands.lends and not self.once else
+                           "正在录制或执行录好的操作，先不收远征。")
         idle_needed, background = bot.idle_needed, bot.ctl.background
-        if forced:
+        if forced or (offered and self._check_postponed):
             bot.idle_needed = 0
+        self._check_postponed = False
+        bot.lent = offered and background
         try:
             return bot.run_once()
         except Exception:
@@ -440,8 +459,8 @@ class Runner:
                 self._emit_status()
             raise
         finally:
-            bot.idle_needed = idle_needed
-            inputs.hands.release()
+            bot.idle_needed, bot.lent = idle_needed, False
+            hands.finish_round()
             if background and not bot.ctl.background:
                 self._notify("远征助手改回前台点击", IGNORED_TEXT, level="warning",
                              dedup_key="ignored", cooldown_sec=86400)  # 每过一小时会再试，不用每次都说
@@ -475,6 +494,8 @@ class Runner:
             self.exit_code = EXIT_ERROR
         finally:
             log.removeHandler(handler)
+            inputs.hands.wanted.clear()
+            self._check_postponed = False
         return self.exit_code
 
     def _loop_with_awake(self) -> int:
@@ -512,6 +533,7 @@ class Runner:
         self._backoff_idx = 0
         while not self._stop.is_set():
             self._maybe_cleanup()
+            inputs.hands.wanted.clear()
             forced = self._take_check_request()
             now = datetime.now()
             if not self.schedule.is_active(now):

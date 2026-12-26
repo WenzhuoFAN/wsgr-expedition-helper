@@ -7,6 +7,7 @@ import tempfile
 import types
 import unittest
 from datetime import datetime
+from datetime import time as clock_time
 from pathlib import Path
 from unittest import mock
 
@@ -83,13 +84,13 @@ class FakeBot:
         self.status = [{**e, "state": None, "remaining": None, "due_at": None, "reason": ""} for e in cfg["expeditions"]]
         self.settlement, self.confirmed, self.unresolved, self.former = None, "", 0, {}
         self.ctl = types.SimpleNamespace(_last_relaunch=None, sequence_active=False, background=False)
-        self.probes = 0
+        self.probes, self.lent = 0, False
 
     take_over = bot_mod.ExpeditionBot.take_over
 
     def run_once(self):
         FakeBot.rounds.append(types.SimpleNamespace(
-            at=self.clock.value - NOON, idle=self.idle_needed, bot=self, dry_run=self.dry_run))
+            at=self.clock.value - NOON, idle=self.idle_needed, lent=self.lent, bot=self, dry_run=self.dry_run))
         self.clock.advance(self.round_seconds)
         step = self.script.pop(0) if self.script else 3600
         if callable(step):
@@ -112,7 +113,7 @@ class FakeBot:
         self.records.append(event_id)
 
 
-class RunnerControlTests(unittest.TestCase):
+class RunnerCase(unittest.TestCase):
     def setUp(self):
         self.clock = FakeClock()
         FakeBot.clock, FakeBot.rounds, FakeBot.script = self.clock, [], []
@@ -152,6 +153,8 @@ class RunnerControlTests(unittest.TestCase):
     def round_times(self):
         return [round(item.at) for item in FakeBot.rounds]
 
+
+class RunnerControlTests(RunnerCase):
     # ----- 立即检查 -----
     def test_check_now_runs_a_round_without_waiting_for_idle(self):
         runner = self.make()
@@ -729,6 +732,185 @@ class RunnerControlTests(unittest.TestCase):
         self.assertAlmostEqual(waiting[0], 1800, delta=2)
         sleeping = [upcoming for _, state, upcoming in self.states() if state == "sleeping"]
         self.assertEqual(sleeping, [20 * 3600])  # 显示的是明天 08:00，不是永远等不到的 13:00
+
+
+class OfferedRoundTests(RunnerCase):
+    """重复执行录好的操作时，两次之间会让值守来收远征。执行的人由时钟上的安排来扮演。"""
+
+    def setUp(self):
+        super().setUp()
+        self.hands = runner_mod.inputs.Hands()
+        self.enterContext(mock.patch.object(runner_mod.inputs, "hands", self.hands))
+        self.hands.acquire()
+        self.hands.lends = True
+
+    def offer(self, seconds=20.0):
+        self.asked = self.hands.wanted.is_set()
+        self.hands.offered.set()
+        self.hands.release()
+        self.clock.at(seconds, self.take_back)
+
+    def take_back(self):
+        self.hands.offered.clear()
+        self.back = self.hands.acquire(blocking=False)
+
+
+    def messages(self):
+        return [data["message"] for _, kind, data in self.events if kind == "state"]
+
+    def test_comes_as_soon_as_it_is_offered(self):
+        self.make()
+        self.runner.bot.ctl.background = True
+        self.clock.at(500, self.offer)
+        self.run_until(700)
+        self.assertTrue(self.asked and self.back)
+        self.assertEqual(len(self.round_times()), 1)
+        self.assertTrue(500 <= self.round_times()[0] <= 501)
+        self.assertEqual((FakeBot.rounds[0].idle, FakeBot.rounds[0].lent), (60, True))  # 不用先等用户停手，但收到一半照样让开
+        self.assertFalse(self.runner.bot.lent)
+        self.assertIn("推迟：正在执行录好的操作，做完这一次就去收远征。", self.messages())
+        self.assertFalse(self.hands.wanted.is_set())
+
+    def test_ordinary_round_in_the_background_still_waits_for_an_idle_user(self):
+        self.hands.release()
+        self.make()
+        self.runner.bot.ctl.background = True
+        self.run_until(100)
+        self.assertEqual(FakeBot.rounds[0].idle, 60)
+
+    def test_playback_that_simply_ends_is_not_an_offer(self):
+        """执行完了或者被你停了，不马上去点：照旧过几分钟再来。"""
+        self.make()
+        self.clock.at(20, self.hands.release)
+        self.run_until(400)
+        self.assertGreaterEqual(self.round_times()[0], 90)
+
+    def test_still_waits_for_an_idle_user_when_it_needs_the_mouse(self):
+        self.make()
+        self.clock.at(500, self.offer)
+        self.run_until(700)
+        self.assertEqual((FakeBot.rounds[0].idle, FakeBot.rounds[0].lent), (60, False))
+
+    def test_check_now_is_kept_until_it_is_offered(self):
+        for background in (False, True):
+            with self.subTest(background=background):
+                self.clock.value, FakeBot.rounds = NOON, []
+                self.make()
+                self.runner.bot.ctl.background = background
+                self.clock.at(100, lambda: self.assertTrue(self.runner.check_now()))
+                self.clock.at(150, self.offer)
+                self.clock.at(171, self.hands.release)
+                self.clock.at(300, self.runner.check_now)
+                self.clock.at(400, self.hands.acquire)
+                self.run_until(500)
+                self.assertEqual([(item.idle, item.lent) for item in FakeBot.rounds], [(0, background), (0, False)])
+
+    def test_check_now_waits_for_a_long_run_and_counts_once(self):
+        """这一次要打很久，值守来问了好几回：还记得你要的是立即检查；查过一次就算数，之后照旧等你停手。"""
+        FakeBot.script = [100, 100]
+        self.make()
+        self.clock.at(100, self.runner.check_now)
+        self.clock.at(1500, self.offer)
+        self.clock.at(2200, self.offer)
+        self.run_until(2300)
+        self.assertEqual([item.idle for item in FakeBot.rounds], [0, 60])
+
+    def test_check_now_that_was_postponed_ends_with_a_pause_or_with_the_playback(self):
+        """你后来按了暂停，或者执行已经结束：过几分钟才轮到它，不能突然抢你的鼠标。"""
+        for pause in (True, False):
+            with self.subTest(pause=pause):
+                self.clock.value, FakeBot.rounds = NOON, []
+                self.hands.acquire(blocking=False)
+                self.make()
+                self.clock.at(100, self.runner.check_now)
+                if pause:
+                    self.clock.at(110, self.runner.pause)
+                    self.clock.at(120, self.runner.resume)
+                self.clock.at(150, self.offer if pause else self.hands.release)
+                self.run_until(600)
+                self.assertEqual([item.idle for item in FakeBot.rounds][:1], [60])
+
+    def test_short_pause_does_not_lose_the_turn(self):
+        self.make()
+        self.clock.at(5, self.runner.pause)
+        self.clock.at(8, self.runner.resume)
+        self.clock.at(20, self.offer)
+        self.run_until(60)
+        self.assertEqual((self.asked, self.round_times()), (True, [20]))
+
+    def test_pause_does_not_ask_when_nothing_was_due(self):
+        self.hands.release()
+        self.make()
+        self.clock.at(100, self.runner.pause)
+        self.clock.at(110, self.runner.resume)
+        asked = []
+        self.clock.at(150, lambda: asked.append(self.hands.wanted.is_set()))
+        self.run_until(200)
+        self.assertEqual((asked, len(self.round_times())), ([False], 1))
+
+    def test_offer_taken_by_someone_else_is_not_tried_again_and_again(self):
+        self.make()
+        tried, acquire = [], self.hands.acquire
+        self.hands.acquire = lambda **how: tried.append(1) or acquire(**how)
+        self.clock.at(100, self.hands.offered.set)
+        self.clock.at(150, self.hands.offered.clear)
+        self.run_until(300)
+        self.assertLess(len(tried), 6)
+
+    def test_a_failed_round_also_gives_the_game_back(self):
+        for error in (bot_mod.UserBusy("你正在操作游戏"), TransientBlock("unknown_screen", "认不出"), KeyError("x")):
+            with self.subTest(error=repr(error)):
+                self.clock.value, FakeBot.rounds, FakeBot.script = NOON, [], [error]
+                self.make()
+                rounds = self.hands._rounds
+                self.clock.at(500, lambda: self.offer(15))
+                self.run_until(600)
+                self.assertEqual((len(self.round_times()), self.hands._rounds - rounds, self.back), (1, 1, True))
+
+    def test_nothing_happens_without_a_round_to_do(self):
+        """还没到收的时候，让出来也不来。"""
+        self.hands.release()
+        self.make()
+        self.clock.at(400, self.hands.acquire)
+        self.clock.at(500, self.offer)
+        self.run_until(1000)
+        self.assertEqual((self.asked, len(self.round_times())), (False, 1))
+
+    def test_paused_guard_does_not_come(self):
+        self.make()
+        self.clock.at(300, self.runner.pause)
+        self.clock.at(500, self.offer)
+        self.run_until(1000)
+        self.assertEqual((self.asked, self.round_times()), (False, []))
+
+    def test_outside_the_schedule_it_does_not_come_or_spin(self):
+        self.make(schedule=Schedule([(clock_time(11), clock_time(12, 5))]))
+        self.clock.at(301, self.offer)
+        self.run_until(1000)
+        self.assertEqual(self.round_times(), [])
+        self.assertLess(len([1 for _, kind, data in self.events if kind == "log" and "不在运行时段" in data["message"]]), 3)
+
+    def test_still_blocked_only_looks_once(self):
+        """受阻时先看一眼恢复了没有；没恢复就接着等，不能因为让出来了就一直看。"""
+        self.hands.release()
+        FakeBot.script = [TransientBlock("unknown_screen", "认不出")]
+        self.make(base_cfg(transient_backoff_seconds=[180], require_user_idle_seconds=60))
+        self.clock.at(100, self.hands.acquire)
+        self.clock.at(400, self.offer)
+        self.run_until(500)
+        self.assertEqual((self.asked, len(self.round_times()), self.runner.bot.probes), (True, 1, 1))
+
+    def test_checking_once_does_not_keep_asking(self):
+        self.make(once=True)
+        self.runner.run()
+        self.assertFalse(self.hands.wanted.is_set())
+        self.assertIn("先不收远征", self.messages()[-1])
+        self.assertNotIn("就去收", self.messages()[-1])
+
+    def test_stops_asking_when_it_ends(self):
+        self.make()
+        self.run_until(100)
+        self.assertFalse(self.hands.wanted.is_set())
 
 
 if __name__ == "__main__":

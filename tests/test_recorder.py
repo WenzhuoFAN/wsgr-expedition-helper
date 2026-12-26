@@ -281,7 +281,7 @@ class RecordTests(RecordCase):
 
     def test_waits_for_the_round_in_progress_and_can_be_cancelled(self):
         recorder = Recorder(self.game, lambda: None)
-        with inputs.hands, mock.patch.object(inputs, "hands", mock.Mock(acquire=mock.Mock(return_value=False))) as hands:
+        with mock.patch.object(inputs, "hands", mock.Mock(acquire=mock.Mock(return_value=False))) as hands:
             hands.acquire.side_effect = lambda timeout: setattr(recorder, "cancelled", True)
             with self.assertRaises(recorder_mod.Interrupted):
                 recorder.prepare()

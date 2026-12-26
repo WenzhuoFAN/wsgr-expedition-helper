@@ -3,7 +3,7 @@
 录制：Recorder.listen() 之后在主线程收鼠标事件，prepare() 在后台线程打开游戏、开始录，finish() 得到录好的操作。
 执行：Player 在后台线程里一步步点，和 Runner 一样用 on_event 报告进度。点击直接交给游戏（见 background），不占你的鼠标。
 录下的操作里有出征时，出海之后只看画面、不看时间（见 sortie）：每一仗打多久、有没有夜战，每次都不一样。
-两者都要先拿到 inputs.hands，值守正在处理一轮时等它做完，之后值守自己会让开。
+两者都要先拿到 inputs.hands，值守正在处理一轮时等它做完，之后值守自己会让开。重复执行时，有远征要收就在两次之间让值守先收。
 """
 from __future__ import annotations
 
@@ -23,7 +23,8 @@ import Quartz
 
 from . import background, inputs
 from .bot import DANGER_TEXT, NORMAL_PAGES, SECOND_LOOK_SECONDS, Controller, read_screen
-from .parse import PAGE_NAMES
+from .ocr import TextBox
+from .parse import PAGE_NAMES, norm
 from .recording import (
     LAST_WAIT_SECONDS, MIN_HOLD_SECONDS, TITLE_BAR, Recording, Step, Tracker, same_shape, to_recorded, to_screen,
     vary_hold, vary_place, vary_wait,
@@ -55,6 +56,14 @@ GONE_REMIND, GONE_PATIENCE = 30.0, 600.0  # 看不到游戏窗口（最小化、
 MAX_READING, READING_PATIENCE = 8, 8.0  # 录制时最多有几下点击在等着认画面；结束录制时最多等它们这么久
 FRAME_SECONDS, FRAMES = 0.25, 5  # 录制时隔多久截一张图，留最近几张：点下去才截，画面已经变了
 MAX_SHOTS = 12  # 录制或执行一次，最多存这么多张出征画面
+
+# 两次之间让值守收远征，收完回到原来的画面
+TABS = {"出征": (0.187, 0.057), "演习": (0.315, 0.057), "远征": (0.444, 0.057), "战役": (0.573, 0.057),
+        "决战": (0.701, 0.057)}  # 出征页、远征页顶上的标签在哪里；选中的那个是白字蓝底，字偶尔认不出来，所以看位置
+BACK_SPOT = (0.031, 0.061)  # 这些页左上角的返回箭头，没有文字
+BAND = (0.1, 0.7)  # 核对画面时只看中间：最上面有舰船数量、红点，最下面那行提示几秒换一句
+STUCK_PATIENCE = (10.0, 30.0, 90.0)  # 值守收完停在不认识的画面（多半是结算没点完）：等这么久就让它再来一次，都不行才停
+SAME_CELLS = 40  # 中间最多差这么多格还算同一个画面。实测同一张图隔几个小时最多差 4 格，换一页差两千多格
 
 # 出征时
 LOOK_SECONDS, IDLE_LOOK_SECONDS = 0.7, 1.5  # 隔多久看一次画面；在战斗、航行时可以慢一点
@@ -398,6 +407,7 @@ class Player:
         self._retries = 0  # 这一趟点了几次「重试」
         self._shots: set[str] = set()  # 存过截图的出征画面，每种一张
         self._let_go, self._hurt = 0, False  # 替你放弃了几次夜战；最后一趟打完有舰船大破
+        self._holding = False  # 现在归我们操作游戏
 
     def start(self):
         """在主线程调用，结束后（收到 "end"）也要在主线程调用 close()。"""
@@ -419,11 +429,13 @@ class Player:
     def run(self):
         try:
             self._progress("等值守的这一轮做完…" if inputs.hands.locked() else "正在打开游戏…")
-            _take_hands(self._stop.is_set)
+            self._take_hands()
             try:
                 self._play()
             finally:
-                inputs.hands.release()
+                inputs.hands.lends = False
+                if self._holding:
+                    inputs.hands.release()
             result, message = "done", f"共执行 {self.times} 次"
             if self._let_go:
                 message += f"。有 {self._let_go} 次遇到夜战，录制里没有，都选了「放弃」"
@@ -441,6 +453,10 @@ class Player:
         if result != "done" and self._where:
             message = f"{message.rstrip('。')}。停在{self._where}"
         self.on_event("end", {"result": result, "message": message})
+
+    def _take_hands(self):
+        _take_hands(self._stop.is_set)
+        self._holding = True
 
     def _progress(self, message: str):
         self.on_event("progress", {"message": message})
@@ -462,6 +478,9 @@ class Player:
                 self._check_start(START_LOOKS if turn == 1 else REPEAT_LOOKS)
                 if turn == 1:
                     self._watch_idle()
+                elif recording.page in ASHORE and inputs.hands.wanted.is_set():
+                    self._let_guard_collect()
+                inputs.hands.lends = turn < self.times and recording.page in ASHORE
                 self._released = time.monotonic()
                 number = 0
                 while number < len(self.steps):
@@ -557,6 +576,100 @@ class Player:
             raise Halted(DANGER_TEXT)
         raise Halted(f"录制是从{PAGE_NAMES[page]}开始的，现在停在{PAGE_NAMES.get(status, PAGE_NAMES['unknown'])}。"
                      "先回到开始时的画面")
+
+    # ----- 两次之间让值守收远征 -----
+    def _let_guard_collect(self):
+        """值守在等着收远征：让它先收取、续派，收完回到原来的画面，接着做下一次。"""
+        page, before = self.recording.page, None
+        for _ in range(REPEAT_LOOKS):
+            scene, tab, last = self._scene(), self._tab() if page != "home" else "", before
+            before = self._middle() if scene.page == page and (tab or page == "home") else None
+            # 没有编号的（战役）回来以后要拿画面核对，等停稳了再记
+            if before and (page == "home" or scene.place or (last and self._same(last, before))):
+                break
+            self._wait_until(time.monotonic() + LOOK_SECONDS)
+        else:
+            log.info("%s：值守要收远征，但没认出现在是哪个画面，怕回不来，下一次再让它收", self._where)
+            return
+        log.info("%s之前，先让值守收远征", self._where)
+        self._progress(f"{self._where}之前先收远征，收完自动接着执行")
+        stuck = ""
+        for patience in STUCK_PATIENCE:
+            if stuck:  # 网络慢的时候，它会留着没点完的结算，下一轮接着点
+                log.info("值守停在%s，让它再来一次", stuck)
+                inputs.hands.wanted.set()
+            self._holding = False
+            came = inputs.hands.lend(lambda seconds: self._wait_until(time.monotonic() + seconds))
+            self._take_hands()
+            stuck = self._come_back(tab, scene.place, before, patience)
+            if not stuck:
+                self._tell()
+                return
+            if not came:
+                break
+        self._give_up(f"收完远征，没能回到{PAGE_NAMES[page]}，现在停在{stuck}")
+
+    def _tab(self) -> str:
+        """顶上选中的是哪个标签，看颜色；都没有选中时返回空。"""
+        width = self.ctl.width
+        chosen = [word for word, (x, y) in TABS.items() if self.ctl.tab_selected(TextBox(word, 1.0, x * width, y * width, 0, 0))]
+        return chosen[0] if len(chosen) == 1 else ""
+
+    def _middle(self) -> tuple:
+        """画面中间那一块，和上面的字。"""
+        img, (top, bottom) = self.ctl.img, (int(edge * self.ctl.width) for edge in BAND)
+        return background.shrink(img[top:bottom]), {
+            norm(box.text) for box in self.ctl.boxes if top < box.y < bottom and len(norm(box.text)) >= 3}
+
+    def _same(self, before: tuple, after: tuple) -> bool:
+        """字也要一样：战役换了难度，画面几乎不变。"""
+        return background.changed(before[0], after[0]) <= SAME_CELLS + 2 * self._idle and before[1] <= after[1]
+
+    def _come_back(self, tab: str, place: str, before: tuple, patience: float) -> str:
+        """值守收完停在远征页。回到走之前的画面，核对还是同一张地图；不是就停，不能打错地方。
+
+        停在不认识的画面时什么都不点，过 patience 秒还这样就返回它的名字；回来了返回空。
+        """
+        page = self.recording.page
+        began = known = seen = time.monotonic()
+        pressed, wrong = -math.inf, 0
+        while True:
+            scene, now = self._scene(), time.monotonic()
+            spent, seen = now - seen, now
+            away = spent > AWAY_SECONDS
+            there = scene.page == page and (page == "home" or self._tab() == tab)
+            if there and (page == "home" or (scene.place == place if place else self._same(before, self._middle()))):
+                return ""
+            target = None if there else self._way_back(scene.page, tab)
+            if there or target is not None:
+                known = now
+            elif away:
+                known += spent
+            elif now - known > patience:
+                return scene_name(scene.page)
+            if away or known != now:
+                began += spent  # 等它重新连接、等窗口回来、停在不认识的画面，都不算
+            if there and place and scene.place:
+                wrong += 1
+                if wrong >= REPEAT_LOOKS:
+                    self._give_up(f"收完远征回来，地图停在 {scene.place}，不是 {place}。选回 {place} 再执行")
+            if now - began > PAGE_PATIENCE:
+                self._give_up("收完远征回来，画面和原来的不一样，没有接着点。选回原来的关卡再执行" if there else
+                              f"收完远征，没能回到{PAGE_NAMES[page]}，现在停在{scene_name(scene.page)}")
+            if target is not None and now - pressed > PRESS_AGAIN and self._press(target):
+                pressed = time.monotonic()
+            self._wait_until(time.monotonic() + LOOK_SECONDS)
+
+    def _way_back(self, page: str, tab: str):
+        """从现在的画面回去，下一下点哪里；不认识的画面不点。tab 为空是要回港口。"""
+        if page == "prepare" or (page in ("expedition", "sortie") and not tab):
+            return BACK_SPOT
+        if page in ("expedition", "sortie"):
+            return TABS[tab]
+        if page == "home":
+            words = [box for box in self.ctl.boxes if norm(box.text) == "出征" and box.y > 0.6 * self.ctl.width]
+            return words[0] if len(words) == 1 else None
+        return None
 
     def _look(self) -> str:
         """看一眼画面。断线时不能照着点：点到「确定」会顶掉你在别的设备上的登录。

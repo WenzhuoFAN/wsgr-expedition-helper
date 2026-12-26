@@ -13,8 +13,43 @@ import Quartz
 from . import permissions
 
 
-# 谁在操作游戏：值守的一轮、录制、执行录好的操作，同一时间只能有一个
-hands = threading.Lock()
+PICK_UP_SECONDS = 20.0  # 让出来之后，最多等值守这么久；它平时每秒看一次
+
+
+class Hands:
+    """谁在操作游戏：值守的一轮、录制、执行录好的操作，同一时间只能有一个。
+
+    重复执行录好的操作要很久。值守要收远征时先举手（wanted），执行的人做完一次就让出来（lend），等它收完再接着做。
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.acquire, self.release, self.locked = self._lock.acquire, self._lock.release, self._lock.locked
+        self.wanted, self.offered = threading.Event(), threading.Event()
+        self.lends = False  # 现在占着的人，做完这一次会让出来
+        self._rounds = 0  # 值守做了几轮
+
+    def finish_round(self):
+        """值守做完一轮，不管成不成。"""
+        self._rounds += 1
+        self.release()
+
+    def lend(self, wait: Callable[[float], None]) -> bool:
+        """占着的人让出来，等值守做完一轮再返回；它一直没有来就返回 False。之后要重新 acquire。wait 是能被打断的等待。"""
+        rounds, waited = self._rounds, 0.0
+        self.offered.set()
+        self.release()
+        try:
+            while self._rounds == rounds and (self.locked() or waited < PICK_UP_SECONDS):
+                wait(0.2)
+                waited += 0.2
+        finally:
+            self.offered.clear()
+            self.wanted.clear()  # 没有人来，下一次就不用再让；它还要收的话会再举手
+        return self._rounds != rounds
+
+
+hands = Hands()
 _last_post = -math.inf  # 本程序最后一次动鼠标的时刻（human.glide 直接发事件，紧跟着的 click 会更新这里）
 _mark: tuple[float, float] | None = None  # 光标应该在的位置：一轮开始时在哪里，之后是本程序最后放下它的地方
 

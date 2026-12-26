@@ -5,28 +5,61 @@ import AppKit as kit
 from Foundation import NSMakeRect, NSMaxX, NSMaxY, NSMidX, NSMidY, NSMinX, NSMinY, NSPointInRect
 
 from .dashboard_model import StateView
-from .recording import Recording, parse_times
+from .recording import MAX_TIMES, Recording, parse_times
 from .ui_kit import (
-    SECONDARY, SEMIBOLD, TONE_COLORS, button, card, column, fill_width, fix, hairline, icon, is_on, label, on, pin,
+    SECONDARY, SEMIBOLD, TONE_COLORS, after, button, card, column, fill_width, fix, hairline, icon, is_on, label, on,
+    on_enter, pin,
     release, row, scroll_page, section, set_on, set_text, setting, setting_card, spacer, switch, symbol, text_field,
 )
 
 IDLE = StateView("录制新的操作", "点「开始录制」会切到游戏，照平时那样点一遍（按住拖动也行），再点一次按钮结束", "idle", "record.circle")
 PANEL_SIZE = (430.0, 58.0)
 PANEL_GAP = 8.0
+SAVED_SECONDS = 2.5  # 「已保存」显示这么久
+
+
+class Hint:
+    """输入框旁边的一句话：存好了，或者填得不对。instead：显示它的时候，先让开位置的那段文字。"""
+
+    def __init__(self, instead=None):
+        self.instead, self._turn = instead, 0
+        self.icon, self.text = icon("checkmark.circle.fill", size=12), label(size=11, color=SECONDARY)
+        self.view = row([self.icon, self.text], spacing=4)
+        self.hide()
+
+    def show(self, text: str, tone: str = "ok"):
+        self._turn += 1
+        self.icon.setImage_(symbol("checkmark.circle.fill" if tone == "ok" else "exclamationmark.triangle.fill", size=12))
+        self.icon.setContentTintColor_(TONE_COLORS[tone])
+        set_text(self.text, text)
+        self._swap(True)
+        if tone == "ok":
+            turn = self._turn
+            after(SAVED_SECONDS, lambda: turn == self._turn and self.hide())
+
+    def hide(self):
+        self._turn += 1
+        self._swap(False)
+
+    def _swap(self, shown: bool):
+        self.view.setHidden_(not shown)
+        if self.instead is not None:
+            self.instead.setHidden_(shown)
 
 
 class RecordingRow:
     def __init__(self, app, recording: Recording):
         self.app, self.recording = app, recording
-        self.name = text_field(self._renamed, "操作名称", placeholder="给这个操作起个名字", width=170)
+        self.name = on_enter(text_field(self._renamed, "操作名称", placeholder="给这个操作起个名字", width=170), self._name_entered)
         self.name.setStringValue_(recording.name)
-        self.times = text_field(self._times_changed, "执行次数", width=44)
+        self.times = on_enter(text_field(self._times_changed, "执行次数", width=44), self._times_entered)
         self.times.setStringValue_(str(recording.times))
         self.play = button("执行", lambda: app.play_recording(recording, self.times.stringValue()), image="play.fill")
         self.remove = button("", lambda: app.delete_recording(recording), image="trash", tip="删除这个操作")
+        about = label(recording.describe(), size=11, color=SECONDARY)
+        self.name_hint, self.times_hint = Hint(about), Hint()
         self.view = row([
-            self.name, label(recording.describe(), size=11, color=SECONDARY), spacer(),
+            self.name, self.name_hint.view, about, spacer(), self.times_hint.view,
             self.times, label("次", firm=True), self.play, self.remove,
         ], spacing=10, insets=(9, 14, 9, 14))
 
@@ -35,15 +68,36 @@ class RecordingRow:
         release(self.name, self.times, self.play, self.remove)
 
     def _renamed(self):
+        self.name_hint.hide()
         self.recording.name = self.name.stringValue().strip()
         self.app.save_recordings()
 
-    def _times_changed(self):
+    def _times_changed(self) -> bool:
+        self.times_hint.hide()
         try:
             self.recording.times = parse_times(self.times.stringValue())
         except ValueError:
-            return  # 还没填完；点「执行」时再提示
-        self.app.save_recordings()
+            return False  # 还没填完；按回车或者点「执行」时再提示
+        return self.app.save_recordings()
+
+    def _name_entered(self):
+        """按了回车：离开输入框，说一声存好了。"""
+        self.name.window().makeFirstResponder_(None)
+        self.name.setStringValue_(self.recording.name)
+        if self.app.save_recordings():
+            self.name_hint.show("已保存")
+
+    def _times_entered(self):
+        try:
+            times = parse_times(self.times.stringValue())
+        except ValueError:
+            self.times.selectText_(None)  # 留在输入框里，接着打就是重填
+            self.times_hint.show(f"填 1～{MAX_TIMES} 的整数", "warn")
+            return
+        self.times.window().makeFirstResponder_(None)
+        self.times.setStringValue_(str(times))
+        if self._times_changed():
+            self.times_hint.show("已保存")
 
 
 class RecordingsPage:

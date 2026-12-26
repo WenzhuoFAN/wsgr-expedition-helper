@@ -748,12 +748,14 @@ class Assistant:
             self.save_recordings()
             self.recordings_page.load()
 
-    def save_recordings(self):
+    def save_recordings(self) -> bool:
         try:
             self.recordings.save()
         except OSError as exc:
             log.warning("录好的操作没有保存成功：%s", exc)
             show_alert("没有保存成功", str(exc))
+            return False
+        return True
 
     # ----- 刷新界面 -----
     def _set_state(self, state, message="", next_check=None):

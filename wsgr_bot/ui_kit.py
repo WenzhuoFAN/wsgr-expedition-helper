@@ -68,7 +68,7 @@ class WSAction(NSObject):
 
     @objc.python_method
     def bind(self, callback, enabled=None):
-        self.callback, self.enabled = callback, enabled
+        self.callback, self.enabled, self.entered = callback, enabled, None
         return self
 
     def invoke_(self, sender):
@@ -79,6 +79,16 @@ class WSAction(NSObject):
 
     def controlTextDidChange_(self, notification):
         self.invoke_(None)
+
+    def control_textView_doCommandBySelector_(self, control, editor, command):
+        """在输入框里按了回车。拼音还没选好字时按的回车，系统不会送到这里。"""
+        if self.entered is None or command != "insertNewline:":
+            return False
+        try:
+            self.entered()
+        except Exception:
+            log.exception("界面操作出错")
+        return True
 
     def comboBoxSelectionDidChange_(self, notification):
         box = notification.object()
@@ -106,6 +116,12 @@ def on_edit(field, callback):
     """输入框内容每次变化、下拉框选中某项时回调。"""
     on(field, callback)
     field.setDelegate_(field.target())
+    return field
+
+
+def on_enter(field, callback):
+    """在 on_edit 过的输入框里按回车时回调。"""
+    field.target().entered = callback
     return field
 
 

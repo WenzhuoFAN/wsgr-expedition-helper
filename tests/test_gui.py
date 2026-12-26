@@ -1676,6 +1676,59 @@ class RecordingTests(GuiTestCase):
         self.type(row.times, "")  # 还没填完，先不存
         self.assertEqual(self.stored()["recordings"][0]["times"], 12)
 
+    def enter(self, field, text):
+        """打完字按回车。"""
+        self.write(field, text)
+        field.currentEditor().doCommandBySelector_("insertNewline:")
+        self.let_system_work()
+
+    def test_enter_confirms_and_leaves_the_field(self):
+        later = []
+        with mock.patch.object(recordings_ui, "after", lambda seconds, callback: later.append(callback)):
+            row = self.add()
+            for field, hint, text, shown, saved in (
+                (row.name, row.name_hint, " 演习 ", "演习", ("演习", 1)), (row.times, row.times_hint, "１２", "12", ("演习", 12)),
+            ):
+                self.assertTrue(hint.view.isHidden())
+                self.enter(field, text)
+                self.assertIsNone(field.currentEditor())  # 光标不留在里面
+                self.assertIsNone(ui_kit.editing_field(self.app.window))
+                self.assertEqual((field.stringValue(), hint.view.isHidden(), hint.text.stringValue()), (shown, False, "已保存"))
+                self.assertEqual([(item["name"], item["times"]) for item in self.stored()["recordings"]], [saved])
+            self.assertTrue(row.name_hint.instead.isHidden())  # 让开位置，别的东西不挪动
+            self.enter(row.name, "战役")  # 又存了一次：前一次的计时到了，不能把它关掉
+            later[0]()
+            self.assertFalse(row.name_hint.view.isHidden())
+            later[-1]()
+            later[1]()
+            self.assertTrue(row.name_hint.view.isHidden() and row.times_hint.view.isHidden())
+            self.assertFalse(row.name_hint.instead.isHidden())
+            self.enter(row.name, "战役")
+            self.write(row.name, "战役 2")  # 接着改，「已保存」就不算数了
+            self.assertTrue(row.name_hint.view.isHidden())
+
+    def test_enter_with_a_wrong_count_stays_in_the_field(self):
+        row, later = self.add(), []
+        with mock.patch.object(recordings_ui, "after", lambda seconds, callback: later.append(callback)):
+            for text in ("0", "abc", "", "1000"):
+                self.enter(row.times, text)
+                self.assertIsNotNone(row.times.currentEditor())
+                self.assertEqual((row.times_hint.view.isHidden(), row.times_hint.text.stringValue()), (False, "填 1～999 的整数"))
+            self.assertEqual((self.stored()["recordings"][0]["times"], self.alerts, later), (1, [], []))
+            self.write(row.times, "5")
+            self.assertTrue(row.times_hint.view.isHidden())
+            with mock.patch.object(self.app.recordings, "save", side_effect=OSError("磁盘满了")):
+                self.enter(row.times, "7")
+                self.enter(row.name, "x")
+            self.assertTrue(row.times_hint.view.isHidden() and row.name_hint.view.isHidden())  # 没存成，不能说已保存
+
+    def test_other_keys_and_fields_are_left_alone(self):
+        field = self.add().name
+        action = field.target()
+        for command in ("insertTab:", "cancelOperation:", "moveLeft:"):
+            self.assertFalse(action.control_textView_doCommandBySelector_(field, None, command))
+        self.assertFalse(self.app.automation.webhook.target().control_textView_doCommandBySelector_(None, None, "insertNewline:"))
+
     def test_recordings_are_still_there_after_reopening(self):
         self.type(self.add().name, "早的")
         self.type(self.add().name, "晚的")

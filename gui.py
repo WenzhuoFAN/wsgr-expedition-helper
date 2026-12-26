@@ -667,8 +667,8 @@ class Assistant:
     def finish_recording(self, *, abandoned: bool = False):
         if self.recorder is None or not self.recorder.listening:
             return
-        note = self.recorder.note
         recording = self.recorder.finish(self.recordings.new_name(), abandoned=abandoned)
+        note = self.recorder.note
         if recording is None:
             log.info("录制结束，没有录到操作")
             self._end_task(StateView("没有录到操作", note or "只录游戏画面里的点击，标题栏和别的窗口不算",

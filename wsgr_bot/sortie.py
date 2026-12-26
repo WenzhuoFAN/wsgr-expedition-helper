@@ -1,11 +1,12 @@
 """认出出征路上的每个画面，并按录下的操作决定在这个画面上点什么。纯逻辑：不截图，也不点。
 
-夜战、「选择战况」、迂回和各种提示来自公开的游戏资料，其余画面的文字和位置都核对过真实截图。
+「选择战况」、迂回和大部分提示来自公开的游戏资料，其余画面的文字和位置都核对过真实截图。
 点的是认出来的按钮本身，位置只用来分辨左右上下（都按截图宽度 W 换算）。
 认不出、拿不准的画面一律不点：等它过去，或者停下来提醒。
 """
 from __future__ import annotations
 
+import copy
 import itertools
 import re
 from dataclasses import dataclass, field, replace
@@ -15,9 +16,9 @@ from .parse import PAGE_NAMES, classify, norm, without_hint
 DEPART, FIGHT, CONTINUE, RETRY = "开始出征", "开始战斗", "点击继续", "重试"
 ADVANCE, HOME = "前进", "回港"
 CHASE, LET_GO = "追击", "放弃"
-DETOUR, EXERCISE = "战术迂回", "演习"
+RETREAT, DETOUR, EXERCISE = "撤退", "战术迂回", "演习"
 FORMATIONS = ("单纵阵", "复纵阵", "轮型阵", "梯形阵", "单横阵")
-ENEMY_BUTTONS = (FIGHT, "撤退", DETOUR, "远程打击")
+ENEMY_BUTTONS = (FIGHT, RETREAT, DETOUR, "远程打击")
 CONTINUE_SPOT = (0.92, 0.735)  # 「点击继续」的位置，按宽度算；获得舰船的画面上没有这几个字，也点这里
 DIALOG_BUTTONS = ("确认", "确定", "取消", "重试", "关闭", "知道了", "我知道了")
 BADGE_SIDE = 0.3  # 战斗结果上，自己的舰船在左边这么宽里
@@ -92,9 +93,34 @@ def _chinese(text: str) -> str:
     word = re.sub(r"[^\u4e00-\u9fff]", "", text).replace("迁回", "迂回")
     if re.fullmatch("点击(.续|继.)", word):
         return CONTINUE
-    if re.fullmatch("[^单复][形型]阵", word):
-        return "轮型阵" if "轮" in word or "型" in word else "梯形阵"
-    return word
+    return _formation(word) or word
+
+
+def _formation(word: str) -> str:
+    """是哪个阵型。常常认错一个字（「単横阵」「様形阵」）；画面还在滑进来时，最后一个字会缺一半（「单纵降」「复纵」）。"""
+    if not (m := re.fullmatch("(.)([纵縱横橫型形])[阵陣降阝际]?", word)):
+        return ""
+    first, kind = m.groups()
+    if kind in "横橫":
+        return "单横阵"
+    if kind in "纵縱":
+        return "单纵阵" if first in "单単單" else "复纵阵" if first in "复複復" else ""
+    return "轮型阵" if first in "轮輪" or (kind == "型" and first not in "梯様") else "梯形阵"
+
+
+def _all_rows(found: dict, width: float) -> dict:
+    """五个阵型从上到下总是这个顺序，隔得一样远：有一两行没认出来的，按认出来的几行推算在哪里。"""
+    rows = {FORMATIONS.index(word): box for word, box in found.items()}
+    first, last = min(rows), max(rows)
+    top, apart = rows[first].y, (rows[last].y - rows[first].y) / (last - first)
+    if apart <= 0 or any(abs(box.y - top - (row - first) * apart) > 0.01 * width for row, box in rows.items()):
+        return found  # 排得不对，不推算
+    whole = {}
+    for row, word in enumerate(FORMATIONS):
+        whole[word] = box = found.get(word) or copy.copy(rows[first])
+        if word not in found:
+            box.text, box.y = word, top + (row - first) * apart
+    return whole
 
 
 def read_scene(boxes, width: float) -> Scene:
@@ -151,7 +177,7 @@ def read_scene(boxes, width: float) -> Scene:
     if said("远程打击结果"):
         return Scene("missile", go_on, width=width)
     if sum(button(word) is not None for word in FORMATIONS) >= 3:  # 敌舰情报和战斗画面上也有阵型，但最多两个
-        return scene("formation", *FORMATIONS)
+        return Scene("formation", _all_rows(scene("", *FORMATIONS).buttons, width), width=width)
     if button(FIGHT, 0.6, 1.0, 0.5, 1.0):
         return scene("enemy", *ENEMY_BUTTONS)
     if said("选择战况"):
@@ -194,12 +220,67 @@ def label_step(step, scene: Scene, x: float, y: float):
 
 CORNER = (0.8, 0.97, 0.7, 0.78)  # 「开始出征」「开始战斗」都在右下角
 BATTLE_SECONDS = 10.0  # 选完阵型要看着打完，隔这么久才会有下一次点击
+QUICK_SECONDS = 1.0  # 隔不到这么久的两下是连着点的：点第二下时，画面多半已经在变了
+TOP_ROW, ROW = 0.274, 0.0945  # 选阵型的五行：第一行的中间在哪里，每行隔多远
 
 
 def _in_corner(step, size) -> bool:
     _, x, y = step.path[0]
     left, right, top, bottom = CORNER
     return len(step.path) == 1 and left <= x / size[0] <= right and top <= y / size[0] <= bottom
+
+
+def _row(step, size) -> int | None:
+    """这一下的位置在选阵型的第几行上；不在那几行上时返回 None。"""
+    _, x, y = step.path[0]
+    row = round((y / size[0] - TOP_ROW) / ROW)
+    return row if len(step.path) == 1 and x / size[0] > 0.48 and 0 <= row < len(FORMATIONS) else None
+
+
+def _fights(steps: tuple) -> list[tuple[int, int]]:
+    """出征之后的每一仗，是从哪一步到哪一步：从「开始出征」或者「前进」之后，到下一次「前进 / 回港」或者回来。"""
+    fights, begin = [], None
+    for i, step in enumerate(steps):
+        if step.button == DEPART or step.page in ("advance", *ASHORE):
+            if begin is not None and i > begin:
+                fights.append((begin, i))
+            sailing = step.button == DEPART or (begin is not None and step.page == "advance" and step.button != HOME)
+            begin = i + 1 if sailing else None
+    return fights if begin is None else [*fights, (begin, len(steps))]
+
+
+def _unread_formation(steps: tuple, begin: int, stop: int, size) -> int | None:
+    """这一仗点过阵型，却没认出来：返回是哪一步；拿不准时返回 None。
+
+    选完阵型要看着打完，所以打之前最后点的就是阵型。前面可能还有等得不耐烦多点的几下：都点在同一行上才算数。
+    猜错了会选错阵型，所以有别的可能就不猜。
+    """
+    if any(step.page == "formation" for step in steps[begin:stop]):
+        return None
+    waits = [i for i in range(begin, min(stop, len(steps) - 1)) if steps[i + 1].wait >= BATTLE_SECONDS
+             and not (steps[i].page or _in_corner(steps[i], size)) and steps[i + 1].page not in ("enemy", "sortie_prepare")]
+    if not waits or (len(waits) > 1 and _in_corner(steps[waits[0] + 1], size)):
+        return None  # 隔了很久才点右下角，后面又隔了很久：分不清点的是「开始战斗」还是「点击继续」
+    if any(_row(steps[i], size) is not None for i in waits[1:]):
+        return None  # 后面那一下也像是选阵型：前面点的可能只是等得不耐烦，也可能中间漏了一次「前进」
+    last = waits[0]
+    start = max((i + 1 for i in range(begin, last + 1) if steps[i].page or _in_corner(steps[i], size)), default=begin)
+    if begin < start <= last and steps[start].wait >= BATTLE_SECONDS:
+        return None  # 这么久可能已经打完了：选阵型的那一下没有录到，这是在点掉战斗结果
+    rows = {_row(step, size) for step in steps[start:last + 1]}
+    return last if len(rows) == 1 and None not in rows else None
+
+
+def unread_formations(steps: tuple) -> bool:
+    """有没有哪一仗没认出选的是哪个阵型：第一仗的，执行到那里会停；后面的，会照前一仗的选。"""
+    for begin, stop in _fights(steps):
+        if any(step.page == "formation" or step.button == RETREAT for step in steps[begin:stop]):
+            continue
+        known = any(step.page == "formation" for step in steps[:begin])
+        fought = any(step.wait >= BATTLE_SECONDS and step.page != "sortie_prepare" for step in steps[begin + 1:stop + 1])
+        if fought or not (known or stop < len(steps)):  # 没隔多久就又在选地图、又点「开始出征」：这一趟没有打
+            return True
+    return False
 
 
 def not_departed(steps: tuple) -> list[tuple[int, int, int]]:
@@ -219,32 +300,40 @@ def cannot_play(steps: tuple) -> str:
         return f"录制里少了「{DEPART}」这一步。从出征页开始重新录一次就好"
     if not any(step.button == DEPART for step in steps):  # 战役也要选阵型，打完不问前进还是回港
         return ""
-    fought = None  # 上一次选阵型是第几步，之后还没有选前进还是回港
+    fought = {}  # 上一次「开始战斗」、上一次选阵型是第几步，之后还没有选前进还是回港
     for i, step in enumerate(steps):
-        if step.page == "formation":
-            if fought is not None and sum(later.wait for later in steps[fought + 1:i + 1]) >= BATTLE_SECONDS:
+        if step.page == "formation" or step.button == FIGHT:
+            if step.page in fought and sum(later.wait for later in steps[fought[step.page] + 1:i + 1]) >= BATTLE_SECONDS:
                 return f"录制里少了一次「{ADVANCE}」。从出征页开始重新录一次就好"
-            fought = i
+            fought[step.page] = i
         elif step.page in ("advance", *ASHORE) or step.button == DEPART:
-            fought = None
+            fought = {}
     return ""
 
 
-def _tapped_again(step, before, following, size) -> bool:
-    """画面反应慢，在同一个按钮上又点了一次。"""
-    if not (step.button and (step.page, step.button) == (before.page, before.button)) \
-            or step.wait >= BATTLE_SECONDS or len(step.path) + len(before.path) != 2:
+def _same_spot(step, before, size) -> bool:
+    """在同一个画面的同一个地方又点了一次。"""
+    if (step.page, step.button) != (before.page, before.button) or len(step.path) + len(before.path) != 2:
         return False
-    if step.page == "sortie" and (step.button == EXERCISE or following is None or following.page != "sortie_prepare"):
-        return False  # 翻地图、选演习的对手，本来就要连着点
+    if step.page in CHOICES and step.button:
+        return True  # 按钮有大有小，点在上面哪里都一样
     (_, x, y), (_, old_x, old_y) = step.path[0], before.path[0]
     return max(abs(x - old_x), abs(y - old_y)) < 0.05 * size[0]
+
+
+def _tapped_again(step, following) -> bool:
+    """画面反应慢，才又点了一次：只算一下。following 是后面那一步。"""
+    if step.wait >= BATTLE_SECONDS:
+        return False
+    if step.page == "sortie":  # 翻地图、选演习的对手，本来就要连着点
+        return step.button != EXERCISE and following is not None and following.page == "sortie_prepare"
+    return bool(step.button) or (step.page in ASHORE and following is not None and following.page not in ("", step.page))
 
 
 def complete_pages(steps: tuple, page: str, size: tuple[float, float]) -> tuple:
     """补上没记下的画面，去掉多点的几下（执行时没点到会自己再点）。
 
-    「开始出征」那一步没认出来，但看得出是出征：补上它。
+    「开始出征」、选阵型没认出来，但看得出是哪一步：补上它。
     一步都没记的，是还不会记画面的旧版录的。从出征页开始、只打一仗的认得出来：右下角的「开始出征」，
     右下角的「开始战斗」，选阵型，看着打完，点掉战斗结果，最后选回港还是前进。别的样子不猜，原样返回。
     """
@@ -263,11 +352,23 @@ def complete_pages(steps: tuple, page: str, size: tuple[float, float]) -> tuple:
             return steps
         labels = {0: ("sortie", ""), start: ("sortie_prepare", DEPART), fights[0] - 1: ("enemy", FIGHT),
                   fights[0]: ("formation", ""), last: ("advance", "")}
+    steps = tuple(replace(step, page=labels[i][0], button=labels[i][1]) if i in labels else step
+                  for i, step in enumerate(steps))
+    for fight in _fights(steps):
+        if (i := _unread_formation(steps, *fight, size)) is not None:
+            steps = (*steps[:i], replace(steps[i], page="formation"), *steps[i + 1:])
+    if page == "sortie" and not steps[0].page and steps[1].button == DEPART \
+            and not _in_corner(steps[0], size):
+        steps = (replace(steps[0], page=page), *steps[1:])  # 没点中时可以再点一次
     kept = []
     for i, step in reversed(list(enumerate(steps))):
-        step = replace(step, page=labels[i][0], button=labels[i][1]) if i in labels else step
-        if not i or not _tapped_again(step, steps[i - 1], kept[-1] if kept else None, size):
-            kept.append(step)
+        following = kept[-1] if kept else None
+        if i and _same_spot(step, steps[i - 1], size):
+            if _tapped_again(step, following):
+                continue
+            if step.wait < QUICK_SECONDS and (following is None or not following.page):
+                step = replace(step, page="", button="")  # 前一下可能已经离开了这个画面，不能等它再出来：照时间点
+        kept.append(step)
     return tuple(reversed(kept))
 
 
@@ -367,7 +468,9 @@ class Voyage:
             if page == "night":
                 self.let_go += 1
                 return Act("press", button=LET_GO)
-            what = {"advance": "该前进还是回港", "formation": "用哪个阵型", "situation": "选哪个战况"}[page]
+            if page == "formation":  # 出征都要选阵型，录制时一定点过
+                return Act("stop", "录制时没认出你选的是哪个阵型，先停下。重新录一次就好")
+            what = {"advance": "该前进还是回港", "situation": "选哪个战况"}[page]
             return Act("stop", f"录制里没有这一步，不知道{what}，先停下")
         step = self.steps[found]
         if page == "situation":

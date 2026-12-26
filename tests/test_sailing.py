@@ -1,6 +1,6 @@
 """出征的离线测试：认画面，以及看着画面打完一趟。游戏、窗口、鼠标和时钟都是假的。
 
-字和位置都来自真实截图；只有夜战、「选择战况」、迂回和各种提示是按公开资料里的按钮文字拼成的。
+字和位置都来自真实截图；只有「选择战况」、迂回和大部分提示是按公开资料里的按钮文字拼成的。
 """
 import threading
 import time
@@ -10,7 +10,7 @@ from dataclasses import replace
 from unittest import mock
 
 from wsgr_bot.parse import classify
-from wsgr_bot.sortie import CONTINUE_SPOT, DEPART, complete_pages, read_scene
+from wsgr_bot.sortie import CONTINUE_SPOT, DEPART, cannot_play, complete_pages, read_scene, unread_formations
 
 from tests import test_recorder as base
 
@@ -44,7 +44,19 @@ FORMATION = page(TITLE, ("选择阵型", .94, .18), ("南京", .09, .43), ("犯�
                  ("复纵阵/", .93, .37), ("轮型阵/", .93, .46), ("様形阵」", .93, .56), ("单横阵", .93, .65))
 BATTLE = page(("复纵阵 同航战", .08, .06), ("15/15", .12, .34), ("91/92", .19, .22), ("首轮炮击》", .51, .06), ("同航战", .88, .06),
               ("柫形阵", .95, .06), ("CA L 88/88", .88, .34))
-NIGHT = page(("追击", .36, .49), ("放弃", .64, .49))
+SLIDING = page(("战舰少女R", .11, .02), ("星座", .04, .43), ("不要放跑任何一个敌人！…她，在看着吗？", .16, .45), ("选择阝", .97, .18),
+               ("适合炮击战的阵型，能发挥最大的炮击威力。", .83, .24), ("单纵降", .97, .28), ("复纵", .97, .37), ("轮型B", .97, .46),
+               ("突击阵型，大幅提高暴击率，被暴击率，大幅降低回避。", .82, .53), ("様形阝", .97, .56), ("可以先制进行一轮反潜攻击。", .72, .65),
+               ("单横降", .97, .65))  # 选阵型的画面还在滑进来，右边缺了一块
+UNEVEN = page(("单纵阵/", .93, .27), ("轮型阵/", .93, .5), ("単横阵", .93, .65))  # 排得不对，推算不出「复纵阵」在哪里
+CAMPAIGN = page(("战舰少女R", .11, .02), ("出征", .20, .06), *TABS, ("普通难度", .79, .21), ("重置", .92, .21), ("奖励", .53, .25),
+                ("60%", .59, .54), ("战列改造核心", .62, .56), ("丹麦海峡海战", .56, .60), ("6/8", .66, .60),
+                ("当日连续消耗七次战役挑战次数都没有获得核心时，第八次挑战成功必定获得一个改造核心", .31, .75))
+CAMPAIGN_ENEMY = page(("敌方-様形阵", .12, .08), ("战列", .06, .29), ("潜艇", .06, .48), ("重巡", .35, .29), ("撤退", .74, .74), ("开始战斗", .90, .74))
+CAMPAIGN_FORMATION = page(("选择阵型", .94, .18), ("不要放跑任何一个敌人！……她，在看着吗？", .21, .45), ("单纵阵", .92, .28), ("复纵阵/", .93, .37),
+                          ("轮型阵/", .93, .46), ("様形阵", .93, .56), ("反潜用阵型，对鱼雷回避大幅上升，并且更适合攻击潜艇。", .76, .62), ("単横阵", .92, .65))
+NIGHT = page(("复纵阵", .05, .06), ("同航战", .12, .06), ("88/92", .19, .22), ("舰队补给：", .34, .37), ("）弹药", .40, .40), ("燃料", .41, .44),
+             ("追击", .34, .49), ("同航战", .88, .06), ("单纵阵", .95, .06), ("x10", .64, .32), ("80.0%", .64, .41), ("放弃", .66, .49))
 GAINS = page(("Lv.122", .18, .05), ("206", .25, .05), ("EXP", .28, .05), ("战斗结果", .50, .08), ("南京", .07, .22), ("MVP", .06, .25),
              ("LV.90", .27, .22), ("+2756", .36, .22), ("升級剩余经验", .36, .26), ("升级剩余经验", .36, .34), ("没剩余经验", .34, .42))
 EXP = [*GAINS, B("点击然续", .91, .74)]
@@ -95,9 +107,39 @@ class ReadingTests(unittest.TestCase):
         }.items():
             with self.subTest(name):
                 self.assertEqual(self.read(boxes).page, name.strip())
+        for boxes in (SLIDING, CAMPAIGN_FORMATION):
+            scene = self.read(boxes)
+            self.assertEqual((scene.page, scene.hit(740.56, 669.04), scene.hit(640, 290)), ("formation", "单横阵", "单纵阵"))
+        self.assertEqual([self.read(boxes).page for boxes in (CAMPAIGN, CAMPAIGN_ENEMY)], ["sortie", "enemy"])
         names = [box.text for box in self.read(FORMATION).buttons.values()]
         self.assertEqual(names, ["单纵阵/", "复纵阵/", "轮型阵/", "様形阵」", "单横阵"])
         self.assertEqual(list(self.read(page(("单纵阵", .9, .2), ("复纵阵", .9, .3), ("輪型阵", .9, .4), ("轮形阵", .9, .8))).buttons), [])
+
+    def test_formation_names_that_are_often_misread(self):
+        rows = {"单纵阵": .274, "复纵阵": .366, "轮型阵": .463, "梯形阵": .556, "单横阵": .652}
+        for name, words in {"单纵阵": "単纵阵 單縱陣 单纵降 单纵", "复纵阵": "複纵阵 復縱陣 复纵 复纵阝", "轮型阵": "輪型阵 轮形阵 轮型B 论型阵",
+                            "梯形阵": "様形阵」 梯型阵 柫形阵 棉形阵 挮形阵 様形阝", "单横阵": "単横阵 单橫陣 单横降/ 车横阵"}.items():
+            for word in words.split():
+                with self.subTest(word):
+                    boxes = page(*((word if row == name else row, .93, y) for row, y in rows.items()))
+                    self.assertEqual({row: box.text for row, box in self.read(boxes).buttons.items()},
+                                     {row: word if row == name else row for row in rows})
+
+    def test_formation_that_could_not_be_read_is_found_by_its_row(self):
+        """五行隔得一样远：认出三行，就知道另外两行在哪里。排得不对的不推算。"""
+        rows = [("单纵阵", .274), ("复纵阵", .366), ("轮型阵", .463), ("梯形阵", .556), ("单横阵", .652)]
+        for known in ((0, 1, 2), (2, 3, 4), (0, 2, 4), (1, 2, 4), (0, 1, 4)):
+            scene = self.read(page(*((rows[i][0], .93, rows[i][1]) for i in known)))
+            self.assertEqual((scene.page, list(scene.buttons)), ("formation", [name for name, _ in rows]))
+            for name, y in rows:
+                box = scene.buttons[name]
+                self.assertEqual(box.text, name)
+                self.assertLess(abs(box.x / W - .93) + abs(box.y / W - y), .01)
+                self.assertEqual(scene.hit(.6 * W, y * W), name)
+        for boxes in (page(("单纵阵", .93, .274), ("复纵阵", .93, .4), ("轮型阵", .93, .463)),
+                      page(("轮型阵", .93, .274), ("复纵阵", .93, .366), ("单纵阵", .93, .463))):
+            self.assertEqual((self.read(boxes).page, len(self.read(boxes).buttons)), ("formation", 3))
+        self.assertEqual(self.read(page(("单纵阵", .93, .274), ("单横阵", .93, .652))).page, "unknown")
 
     def test_a_dimmed_map_behind_is_not_sailing(self):
         """按钮没认全的时候，后面的地图照样认得出来：再看一眼，不能当成在航行。"""
@@ -166,6 +208,14 @@ def old_recording():
         (36.5, 619, 355), (1.5, 781, 385), (1.0, 873, 382), (0.8, 854, 395), (0.9, 750, 389), (1.6, 702, 514))]
 
 
+def campaign():
+    """你录的「战列舰改造核心」：点完「开始战斗」半秒就点了单横阵，阵型还没认出来。"""
+    clicks = [tap(wait, x, y) for wait, x, y in (
+        (1.0, 515, 505), (1.4, 923, 784), (1.1, 849, 732), (0.4, 897, 712), (0.4, 952, 780), (0.5, 741, 669), (32.8, 622, 525),
+        (0.5, 622, 525), (1.2, 847, 523), (0.4, 878, 541))]
+    return [clicks[0], replace(clicks[1], page="sortie_prepare", button="开始出征"), *clicks[2:]]
+
+
 class OldRecordingTests(unittest.TestCase):
     def complete(self, steps, start="sortie"):
         return [(step.page, step.button) for step in complete_pages(tuple(steps), start, (1051.0, 820.0))]
@@ -182,6 +232,67 @@ class OldRecordingTests(unittest.TestCase):
         for case in (steps[1:], steps[:7], steps[:8], steps + steps[5:], far, [steps[0]], [tap(1, 100, 100)] * 9):
             self.assertEqual(set(self.complete(case)), {("", "")})
         self.assertEqual(set(self.complete(steps, "home")), {("", "")})
+
+    def test_formation_that_could_not_be_read_is_filled_in(self):
+        """选完阵型要看着打完：隔很久才有下一次点击，之前最后点的就是阵型。拿不准是哪一下时不猜。"""
+        def picked(steps, start="sortie"):
+            pages = self.complete(steps, start)
+            return [number for number, (name, _) in enumerate(pages, 1) if name == "formation"], unread_formations(
+                complete_pages(tuple(steps), start, (1051.0, 820.0)))
+        steps = campaign()
+        self.assertEqual(self.complete(steps)[:6], [
+            ("sortie", ""), ("sortie_prepare", "开始出征"), ("", ""), ("", ""), ("", ""), ("formation", "")])
+        self.assertEqual(self.complete(steps, "home")[0], ("", ""))
+        self.assertEqual(picked(steps), ([6], False))
+        long, corner, night = tap(30, 622, 525), tap(1, 952, 780), at("night", "追击", 30.0)
+        self.assertEqual(picked([*steps[:6], tap(.3, 760, 660), *steps[6:]]), ([7], False))  # 同一行上点了两下
+        self.assertEqual(picked([*steps[:6], night, long]), ([6], False))
+        self.assertEqual(picked([*steps[:6], tap(40, 357, 515), tap(30, 960, 770)]), ([6], False))  # 夜战也没认出来
+        for unsure in (
+            [*steps[:6], tap(.3, 741, 400), *steps[6:]],  # 前后点了两行，不知道哪一下算数
+            [*steps[:5], tap(.5, 300, 669), *steps[6:]],  # 点在左边的空白处
+            [*steps[:5], tap(.5, 741, 200), *steps[6:]], [*steps[:5], tap(.5, 741, 750), *steps[6:]],
+            [*steps[:5], *steps[6:]],  # 只有「开始战斗」
+            [*steps[:2], tap(1, 741, 669), replace(corner, wait=12.0), tap(1, 741, 290), long],  # 路上点了一下，等了很久才开打
+            [*steps[:2], tap(1, 741, 669), at("enemy", "开始战斗", 12.0), tap(1, 741, 290), tap(3, 500, 500)],
+            [*steps[:5], Step(.5, .1, ((0.0, 741, 669), (.1, 741, 600))), *steps[6:]], steps[:2], steps[:6],
+            [*steps[:2], at("night", "放弃", x=660, y=515), long],  # 选的是夜战
+        ):
+            self.assertEqual(picked(unsure), ([], True))
+        self.assertEqual(picked([*steps[:6], tap(30, 960, 770)]), ([6], False))
+        for fight in (corner, at("enemy", "开始战斗")):  # 可能想了 12 秒才选阵型，也可能选的那一下没录到、已经打完了
+            self.assertEqual(picked([*steps[:2], fight, tap(12, 741, 669), long]), ([], True))
+        self.assertEqual(picked([*steps[:2], tap(1, 741, 290), at("enemy", "开始战斗", 9.0), tap(1, 741, 669), long]), ([5], False))
+        self.assertEqual(picked([*BEGIN, at("sortie", "9-5"), tap(1, 741, 669), long]), ([], False))  # 没有出发
+        self.assertEqual(picked([*BEGIN, at("formation", "复纵阵"), tap(40, 660, 515), long]), ([3], False))  # 夜战没认出来
+        known = [*BEGIN, at("formation", "复纵阵"), at("advance", "前进", 40.0)]
+        self.assertEqual(picked([*known, tap(15, 500, 500), at("advance", "回港")]), ([3], False))  # 第二个点没有打
+        self.assertEqual(picked([*known, corner, tap(.5, 300, 669), at("advance", "回港", 30.0)]), ([3], True))
+        self.assertEqual(picked([*known, corner, tap(.5, 741, 669), long]), ([3, 6], False))  # 第二仗没认出来
+        self.assertEqual(picked([*known, corner, tap(.5, 300, 669), long]), ([3], True))
+        self.assertEqual(picked(known), ([3], False))  # 只录到「前进」：后面照第一仗的选
+        self.assertEqual(picked([*known[:3], at("advance", "回港", 40.0), tap(1, 741, 669), long]), ([3], False))  # 已经回港了
+        self.assertEqual(picked([*known[:3], at("advance", "回港", 40.0), at("sortie", "9-5"), tap(1, 741, 669), long]), ([3], False))
+        self.assertEqual(picked([at("sortie", "演习"), tap(1, 741, 669), long]), ([], False))  # 没有出征
+
+        fight, read, home = at("enemy", "开始战斗", 6), at("formation", "单横阵", 1.5), at("advance", "回港")
+        self.assertEqual(picked([*BEGIN, fight, read, tap(.4, 741, 385), long]), ([4], False))  # 选完又点了一下
+        self.assertEqual(picked([*steps[:6], at("night", "放弃", 30, 660, 515), long]), ([6], False))
+        self.assertEqual(picked([*steps[:6], tap(40, 960, 770), at("advance", "回港", 12.0)]), ([6], False))  # 看完经验停了很久
+        self.assertEqual(picked([*steps[:2], tap(1, 741, 669), tap(12, 952, 780), tap(1, 300, 290), long]), ([], True))
+        for between in ([tap(3, 525, 505)], [tap(3, 525, 505), at("sortie_prepare", "", 12.0), tap(2, 300, 400)]):
+            for wait in (3.0, 12.0):  # 第一次弹出了提示，关掉以后看了很久才又点「开始出征」：点掉提示的那一下不是选阵型
+                steps = [*BEGIN, *between, at("sortie_prepare", DEPART, wait), fight, read, tap(40, 622, 525), home]
+                self.assertEqual(picked(steps), ([len(between) + 5], False))
+        slow = at("advance", "回港", 12.0)  # 看完战斗经验，停了很久
+        self.assertEqual(picked([*BEGIN, fight, tap(45, 622, 525), tap(1.5, 622, 525), slow]), ([], True))  # 选阵型的那一下没录到
+        for early in ([tap(1, 849, 732), tap(11, 741, 385)], [tap(1, 849, 732), tap(11, 897, 712), tap(.6, 952, 780), tap(.5, 741, 385)]):
+            self.assertEqual(picked([*BEGIN, *early, tap(40, 622, 525), home]), ([], True))  # 路上点了一下，隔了很久才选阵型
+        two = [*BEGIN, fight, tap(.5, 741, 669), tap(45, 622, 525), tap(2, 357, 515), fight, tap(.5, 741, 385), tap(45, 622, 525), home]
+        self.assertEqual(picked(two), ([], True))  # 「前进」也没认出来：其实是两仗
+        self.assertEqual(picked([*BEGIN, at("enemy", "撤退", 6), *BEGIN, fight, read, home]), ([7], False))  # 第一次没有打
+        self.assertEqual(picked([*BEGIN, at("enemy", "撤退", 6)]), ([], False))
+        self.assertEqual(picked([*BEGIN, tap(12, 741, 669), long]), ([3], False))  # 没遇上敌舰情报，航行了 12 秒
 
     def test_departure_that_could_not_be_read_is_filled_in(self):
         corner, filled = tap(1, 900, 785), ("sortie_prepare", "开始出征")
@@ -211,8 +322,22 @@ class OldRecordingTests(unittest.TestCase):
             [BEGIN[1], at("sortie_prepare", ""), at("sortie_prepare", "")],
             [at("advance", "前进"), at("advance", "前进", 30)],  # 隔了一仗
             [at("advance", "前进"), at("advance", "回港")],
+            [at("sortie", ""), at("sortie", ""), at("sortie", "9-5")], [at("home", ""), at("home", "", 12), at("sortie", "")],
+            [at("sortie", "演习"), at("sortie", "演习", 0.4), at("sortie_prepare", "")],
+            [at("home", ""), at("home", "", x=700), at("sortie", "")], [at("home", ""), at("home", ""), at("home", "", x=700)],
+            [at("situation", "", x=300), at("situation", "", 0.4, x=800)], [at("result", ""), at("result", ""), at("expedition", "")],
         ):
             self.assertEqual(self.complete(steps), [(step.page, step.button) for step in steps])
+        for page, following in (("sortie", BEGIN[1]), ("home", at("sortie", "9-5"))):  # 战役的关卡、港口的「出征」，没有认出按钮
+            steps = [at(page, ""), at(page, "", 0.4), at(page, "", 0.4), following]
+            self.assertEqual(self.complete(steps), [(page, ""), (following.page, following.button)])
+        self.assertEqual(self.complete([at("advance", "前进", x=330), at("advance", "前进", 0.4, x=400)]), [("advance", "前进")])
+        for after in ([], [tap(1, 500, 500)]):  # 点第一下就离开了这个画面，第二下不能再等它
+            for page, button in (("home", ""), ("sortie_prepare", ""), ("sortie", "演习"), ("expedition", "")):
+                steps = [at(page, button), at(page, button, 0.4), at(page, button, 0.4), *after]
+                self.assertEqual(self.complete(steps), [(page, button)] + [("", "")] * (2 + len(after)))
+                steps[1:3] = [at(page, button, 1.5)]  # 隔得久的，点的时候画面确实还没变
+                self.assertEqual(self.complete(steps)[:2], [(page, button)] * 2)
 
 
 # ----- 看着画面打 -----
@@ -233,6 +358,7 @@ class Sea(base.FakeGame):
         self.case, self.trips, self.route = case, [list(trip) for trip in trips], []
         self.here, self.until, self.blank = "map", None, 0.0
         self.clicked, self.saved = [], []
+        self.card = 0.5  # 地图在这个位置的右边，左边什么都没有
         self.deaf = {}  # 画面 → 头几下点了没反应
         self.place, self.flicker = MAP, 0
         self.badges = []  # 放大之后才认得出来的字
@@ -281,7 +407,7 @@ class Sea(base.FakeGame):
                 self.route = self.trips.pop(0) if self.here == "fleet" else [] if word == "回港" else self.route
                 self.until = self.case.now + self.lag[self.here]
         elif self.here == "map":
-            if x > 0.5:  # 左边什么都没有
+            if x > self.card:
                 self.go("fleet")
         elif self.here == "fleet" and word == DEPART:
             self.route = self.trips.pop(0)
@@ -329,6 +455,26 @@ class SailingTests(base.PlayCase):
                 self.assertEqual(result, ("done", "共执行 4 次。有 1 次遇到夜战，录制里没有，都选了「放弃」"))
                 fight = ["开始出征", "开始战斗", "复纵阵", "回港"]
                 self.assertEqual(self.words(), [*fight, *fight, "开始出征", "复纵阵", "放弃", "回港", *fight])
+
+    def test_campaign_recorded_in_a_hurry(self):
+        """你录的战役：阵型是滑进来的时候点的，执行时「单横阵」又会认成「単横阵」。"""
+        steps = complete_pages(tuple(campaign()), "sortie", (1051.0, 820.0))
+
+        def ready(sea):
+            sea.place, sea.card = CAMPAIGN, 0.45
+        trip = [("spotted", 2), "enemy", ("sliding", .4), "formation", ("fight", 30), "result", "exp"]
+        with mock.patch.dict(SCREENS, enemy=CAMPAIGN_ENEMY, formation=CAMPAIGN_FORMATION, sliding=SLIDING,
+                             spotted=page(("战舰少女R", .11, .02), ("发现敌踪！", .51, .59))):
+            for realistic in (False, True):
+                result = self.sail(steps, trip, [*trip[:-2], "night", ("fight", 20), "result", "exp", "ship"], trip, prepare=ready,
+                                   realistic=realistic)
+                self.assertEqual(result, ("done", "共执行 3 次。有 1 次遇到夜战，录制里没有，都选了「放弃」"))
+                fight = ["开始出征", "开始战斗", "单横阵"]
+                self.assertEqual(self.words(), [*fight, *fight, "放弃", *fight])
+            missed = self.sail(steps, trip, prepare=lambda sea: (ready(sea), sea.deaf.update(map=1)))  # 点地图那一下没反应
+            self.assertEqual((missed[0], self.words()), ("done", fight))
+            unread = self.sail((*steps[:5], *steps[6:]), trip, prepare=ready)
+            self.assertEqual((unread[0], "没认出你选的是哪个阵型" in unread[1], self.words()), ("failed", True, fight[:2]))
 
     def test_every_page_is_photographed_once(self):
         self.sail(ONE_FIGHT, [*FIGHT, "ship", "loot"], [*FIGHT, "ship"])
@@ -467,7 +613,7 @@ class SailingTests(base.PlayCase):
         for here, most in (("fleet", 3), ("formation", 3), ("exp", 8), ("advance", 3)):
             self.assertEqual(self.sail(home, [*FIGHT, "advance"], prepare=lambda sea: sea.lag.update({here: 45}))[0], "done")
             self.assertEqual(sum(click[0] == here for click in self.game.clicked), most)
-        partly = [box for box in FORMATION if box.text != "复纵阵/"]
+        partly = UNEVEN
 
         def unread(sea):
             probe, sea.lag = sea.probe, {"formation": 45}
@@ -558,7 +704,7 @@ class SailingTests(base.PlayCase):
                 seen = probe()
                 if sea.here == "formation" and sea.boxes and len(sea.lost["formation"]) < 2 and len(missed) < 10:
                     missed.append(1)
-                    sea.boxes = [box for box in sea.boxes if box.text != "复纵阵/"]
+                    sea.boxes = UNEVEN
                 return seen
             sea.probe = look
         self.assertEqual(self.sail(ONE_FIGHT, FIGHT, prepare=patchy)[0], "done")
@@ -642,6 +788,12 @@ class SailingTests(base.PlayCase):
         merged = tuple(replace(step, page="", button="") if step.button == "前进" else step for step in TWO_FIGHTS)
         result, message = self.sail(merged, [*FIGHT, "advance"])
         self.assertEqual((result, "少了一次「前进」" in message, self.presses), ("failed", True, []))
+        merged = (*BEGIN, at("enemy", "开始战斗"), tap(.5, 741, 669), tap(45, 622, 525), at("enemy", "开始战斗"), at("formation", "复纵阵"))
+        result, message = self.sail(merged, [*FIGHT, "advance"])  # 第一仗的阵型也没认出来
+        self.assertEqual((result, "少了一次「前进」" in message, self.presses), ("failed", True, []))
+        for first in (at("enemy", "开始战斗"), at("enemy", "战术迂回")):
+            once = (*BEGIN, first, at("enemy", "开始战斗", 12.0 if first.button == "战术迂回" else 9.0), at("formation", "复纵阵", 9.0), at("advance", "回港"))
+            self.assertEqual(cannot_play(once), "")
         result, message = self.sail((at("advance", "前进"), at("formation", "复纵阵")), times=1)  # 从半路开始录的
         self.assertEqual((result, "少了「开始出征」" in message, self.presses), ("failed", True, []))
         campaign = (at("formation", "复纵阵"), at("formation", "单横阵", 40.0))  # 战役打两场，没有出征，照时间点
@@ -772,7 +924,10 @@ class SailingTests(base.PlayCase):
     def test_buttons_that_can_not_be_read(self):
         """「点击继续」的位置是固定的，没认出来也能点；阵型没认出来就不点。"""
         self.assertEqual(self.sail(ONE_FIGHT, ["formation", ("fight", 30), "early", "exp"])[0], "done")
-        partly = [box for box in FORMATION if box.text != "复纵阵/"]
+        rows = [box for box in FORMATION if box.text != "复纵阵/"]
+        with mock.patch.dict(SCREENS, formation=rows):  # 只有它没认出来：上下几行认出来了，就知道它在哪里
+            self.assertEqual(self.sail(ONE_FIGHT, FIGHT)[0], "done")
+        partly = UNEVEN
         with mock.patch.dict(SCREENS, formation=partly):
             result, message = self.sail(ONE_FIGHT, FIGHT)
             self.assertEqual((result, "没有找到「复纵阵」" in message, self.words()[-1]), ("failed", True, "开始战斗"))
@@ -962,6 +1117,131 @@ class RecordingPagesTests(base.RecordCase):
         self.assertEqual((recording.sails, saved), (True, ["record-unknown"]))  # 出征之前认不出的不存
         again = Recording.from_dict(recording.to_dict())
         self.assertEqual([(step.page, step.button) for step in again.steps], pages)
+
+    def shot(self, boxes):
+        """录制时截下的一张图，两倍清晰度。"""
+        return types.SimpleNamespace(shape=(1640, 2102, 3), boxes=[
+            types.SimpleNamespace(**{**vars(box), "x": box.x * 2, "y": box.y * 2}) for box in boxes])
+
+    def label(self, before, late, x, y):
+        """点之前隔 0.3 秒截的几张，和点的时候截的一张；返回记下的画面和按钮。"""
+        self.start()
+        self.recorder._frames.extend((self.now + 1.0 - 0.3 * i, self.shot(boxes)) for i, boxes in reversed([*enumerate(reversed(before))]))
+        self.recorder._frames.append((self.now + 1.05, self.shot(RETRY)))  # 点完之后截的不算
+        self.shown[:] = self.shot(late).boxes
+        self.click(base.GAME.x + x, base.GAME.y + y)
+        for thread in self.recorder._reading:
+            thread.join()
+        step, = self.recorder.finish("x").steps
+        return step.page, step.button
+
+    def test_looks_at_the_picture_from_before_the_click(self):
+        """点完马上就换了画面，点的时候才截就晚了；画面刚刚出来的，点之前的又太早。"""
+        blank, row = [], (741, 669)
+        for before, late, spot, expected in (
+            ([FORMATION, FORMATION], blank, row, ("formation", "单横阵")),
+            ([ENEMY, SLIDING], blank, row, ("formation", "单横阵")),
+            ([FORMATION, blank], blank, row, ("formation", "单横阵")),  # 截的那一刻已经在换画面了
+            ([ENEMY, blank], SLIDING, row, ("formation", "单横阵")),
+            ([blank, ENEMY], FORMATION, row, ("formation", "单横阵")),
+            ([SAILING, SAILING], ENEMY, (946, 788), ("enemy", "开始战斗")),
+            ([MAP, MAP], FLEET, (925, 778), ("sortie", "9-5")),  # 点的是地图，不是「开始出征」
+            ([EXP, EXP], ADVANCE, (357, 515), ("", "")),  # 点掉战斗经验的，不是「前进」
+            ([SHIP, SHIP], ADVANCE, (357, 515), ("", "")),
+            ([ADVANCE, ADVANCE], blank, (357, 515), ("advance", "前进")),
+            ([BATTLE, SAILING], blank, row, ("", "")),
+            ([], FORMATION, row, ("formation", "单横阵")),
+            ([FLEET, FLEET], blank, (300, 600), ("sortie_prepare", "")),
+            ([blank], MAP, (772, 447), ("sortie", "9-5")),
+            ([MAP, blank], FLEET, (925, 778), ("sortie_prepare", "开始出征")),  # 点的时候地图已经不在了
+            ([EXP, blank], ADVANCE, (357, 515), ("", "")),
+            ([ADVANCE, SAILING], blank, (357, 515), ("", "")),  # 更早的那张是上一个画面
+            ([FORMATION, blank, blank], ENEMY, row, ("", "")),
+        ):
+            with self.subTest(before=len(before), expected=expected):
+                self.assertEqual(self.label(before, late, *spot), expected)
+
+    def second(self, gap, frames, late, x, y):
+        """点了一下，松开 gap 秒后又点一下。frames：离第一下松开多少秒开始截的、截到什么。返回第二下记下的画面和按钮。"""
+        self.start()
+        self.shown[:] = []
+        self.click(base.GAME.x + 300, base.GAME.y + 600)
+        for thread in self.recorder._reading:
+            thread.join()
+        self.recorder._frames.clear()
+        self.recorder._frames.extend((self.now + offset, self.shot(boxes)) for offset, boxes in frames)
+        self.shown[:] = self.shot(late).boxes
+        self.click(base.GAME.x + x, base.GAME.y + y, after=gap)
+        for thread in self.recorder._reading:
+            thread.join()
+        self.assertEqual(len(self.recorder.tracker.steps), 2)
+        scene = self.recorder._pages.get(1)
+        self.recorder.finish("x")
+        if scene is None:
+            return "", ""
+        return scene[0].page, scene[0].hit(*scene[1:]) or scene[0].place
+
+    def test_quick_clicks_do_not_look_at_the_page_before(self):
+        """上一下之前截的图是上一个画面，不能拿来说明这一下点的是什么。"""
+        forward, home = (357, 515), (702, 514)
+        for gap, frames, late, spot, expected in (
+            (0.4, [(-0.2, ADVANCE), (0.1, SAILING)], [], forward, ("unknown", "")),  # 点了「前进」又点一下：只前进了一次
+            (0.4, [(-0.2, ADVANCE)], SAILING, forward, ("sailing", "")),
+            (0.5, [(-0.2, MAP), (0.1, [])], FLEET, (925, 778), ("sortie_prepare", "开始出征")),  # 画面刚出来就点了
+            (0.5, [(-0.2, EXP), (0.1, SAILING)], ADVANCE, home, ("advance", "回港")),
+            (0.4, [(0.0, ENEMY), (0.3, FORMATION)], [], (741, 669), ("formation", "单横阵")),
+            (0.4, [(0.0, FORMATION), (0.3, [])], [], (741, 669), ("formation", "单横阵")),
+            (0.4, [(0.0, MAP)], [], (300, 600), ("unknown", "")),  # 地图多半已经在换了，不能说还在出征页
+            (1.5, [(0.0, MAP), (1.2, MAP)], [], (300, 600), ("sortie", "9-5")),
+        ):
+            with self.subTest(gap=gap, expected=expected):
+                self.assertEqual(self.second(gap, frames, late, *spot), expected)
+
+    def test_pictures_that_look_the_same_are_read_once(self):
+        reads = []
+        with mock.patch.object(recorder_mod, "read_screen", lambda img: (reads.append(1), (img.boxes, None))[1]):
+            self.label([SAILING, SAILING], SAILING, 741, 669)
+            self.assertEqual(len(reads), 1)
+            self.label([FORMATION, SAILING], ENEMY, 741, 669)
+            self.assertEqual(len(reads), 3)  # 前一张上点中了，后面的不用再认
+
+    def test_keeps_taking_pictures_while_recording(self):
+        case, naps = self, []
+
+        def sleep(seconds):
+            naps.append(seconds)
+            if len(naps) == 9:
+                case.recorder.listening = False
+        self.start()
+        shots = iter([*range(4), recorder_mod.CaptureError("截不到"), *range(5, 20)])
+
+        def capture(win):
+            self.assertIs(win, self.recorder.win)
+            self.now += 0.1
+            shot = next(shots)
+            if isinstance(shot, Exception):
+                raise shot
+            return shot, 2.0
+        began = self.now
+        self.assertTrue(self.watching.wait(5))  # 开始录就开始截
+        with mock.patch.object(recorder_mod, "capture", capture), mock.patch.object(recorder_mod.time, "sleep", sleep):
+            self.watch(self.recorder)
+        self.assertEqual([shot for _, shot in self.recorder._frames], [3, 5, 6, 7, 8])
+        self.assertAlmostEqual(self.recorder._frames[-1][0], began + 0.8)
+        self.assertTrue(all(0.05 <= nap <= recorder_mod.FRAME_SECONDS for nap in naps))
+
+    def test_says_so_when_the_formation_was_not_read(self):
+        """录完就说，别等执行到那里才停下。"""
+        for boxes, warned in ((FORMATION, False), ([], True)):
+            self.start()
+            for shown, x, y, after in ((MAP, 772, 447, 1), (FLEET, 925, 778, 1), (ENEMY, 946, 788, 5), (boxes, 300 if warned else 741, 669, 1),
+                                       (RESULT, 500, 500, 40)):
+                self.shown[:] = self.shot(shown).boxes
+                self.click(base.GAME.x + x, base.GAME.y + y, after=after)
+                for thread in self.recorder._reading:
+                    thread.join()
+            self.recorder.finish("x")
+            self.assertEqual("没认出你选的是哪个阵型" in self.recorder.note, warned)
 
     def test_retry_is_not_recorded(self):
         """执行时会自己点「重试」，录下来就会点在别的东西上。"""

@@ -1,4 +1,5 @@
 """录制和执行的离线测试：窗口、画面、鼠标和时钟都是假的，不监听也不点击真正的鼠标。"""
+import threading
 import types
 import unittest
 from unittest import mock
@@ -90,13 +91,14 @@ class RecordCase(RecorderCase):
         event = types.SimpleNamespace(
             addGlobalMonitorForEventsMatchingMask_handler_=lambda mask, handler: self.monitors.append(handler) or handler,
             removeMonitor_=self.monitors.remove)
-        self.naps = []
+        self.naps, self.watch, self.watching = [], Recorder._watch, threading.Event()
         self.shown = []  # 点的那一刻，画面上的字
         clock = types.SimpleNamespace(sleep=self.naps.append, monotonic=lambda: self.now)
         for target, name, value in (
             (recorder_mod.kit, "NSEvent", event), (recorder_mod, "time", clock),
             (recorder_mod, "capture", lambda win: (types.SimpleNamespace(shape=(1640, 2102, 3), boxes=self.shown), 2.0)),
-            (recorder_mod, "read_screen", lambda img: (img.boxes, None)),
+            (recorder_mod, "read_screen", lambda img: (img.boxes, None)), (Recorder, "_watch", lambda recorder: self.watching.set()),
+            (recorder_mod, "_same", lambda img, other: img.boxes == other.boxes),
         ):
             patcher = mock.patch.object(target, name, value)
             patcher.start()

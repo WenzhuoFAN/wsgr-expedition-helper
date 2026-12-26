@@ -14,6 +14,7 @@ import random
 import subprocess
 import threading
 import time
+from collections import deque
 from dataclasses import replace
 from typing import Callable
 
@@ -28,8 +29,10 @@ from .recording import (
     vary_hold, vary_place, vary_wait,
 )
 from .sortie import (
-    ADVANCE, ASHORE, BADGE_SIDE, CONTINUE, CONTINUE_SPOT, DEPART, DETOUR, EXERCISE, HURT_AHEAD, PASSED, REFUSED, RETRY,
+    ADVANCE, ASHORE, BADGE_SIDE, CONTINUE, CONTINUE_SPOT, DEPART, DETOUR, EXERCISE, HURT_AHEAD, LABELLED, PASSED, QUICK_SECONDS,
+    REFUSED, RETRY,
     Act, Scene, Voyage, cannot_play, complete_pages, damaged, label_step, read_scene, refusal, scene_name,
+    unread_formations,
 )
 from .window import CaptureError, capture, find_game_window, on_screen, verify_target
 
@@ -49,7 +52,8 @@ UNANSWERED_CLICKS = 3  # 连着这么多下画面都没变，就是没点到
 SWITCH_SECONDS = 1.5  # 切换桌面的动画要这么久
 RECONNECT_PATIENCE = 120.0  # 游戏自己在重新连接，最多等这么久
 GONE_REMIND, GONE_PATIENCE = 30.0, 600.0  # 看不到游戏窗口（最小化、在别的桌面）：等这么久提醒一次，最多等这么久
-MAX_READING, READING_PATIENCE = 8, 3.0  # 录制时最多同时有几张截图在认字；结束录制时最多等它们这么久
+MAX_READING, READING_PATIENCE = 8, 8.0  # 录制时最多有几下点击在等着认画面；结束录制时最多等它们这么久
+FRAME_SECONDS, FRAMES = 0.25, 5  # 录制时隔多久截一张图，留最近几张：点下去才截，画面已经变了
 MAX_SHOTS = 12  # 录制或执行一次，最多存这么多张出征画面
 
 # 出征时
@@ -104,6 +108,11 @@ def _clock() -> float:
 def _uptime() -> float:
     """和鼠标事件的时间戳用同一个时钟。"""
     return kit.NSProcessInfo.processInfo().systemUptime()
+
+
+def _same(img, other) -> bool:
+    """两张截图看上去一样，认一张就够了。"""
+    return background.changed(background.shrink(img), background.shrink(other)) < RESTLESS_CELLS
 
 
 class GameClicks:
@@ -182,8 +191,9 @@ class Recorder:
         self.tracker: Tracker | None = None
         self._opening = self._holding = False
         self._pages: dict[int, tuple[Scene, float, float]] = {}  # 第几步 → 当时的画面，点在截图的哪个像素
+        self._frames: deque[tuple[float, object]] = deque(maxlen=FRAMES)  # 最近几张截图：（什么时候开始截的，截图）
         self._reading: list[threading.Thread] = []
-        self._reader = threading.Lock()
+        self._reader, self._saving = threading.Semaphore(2), threading.Lock()
         self._shots: int | None = None  # 出征之后存了几张认不出的画面；还没出征时为 None
         self.clicks = GameClicks(ctl.bundle_id, self.handle)
         self._scroll_checked = 0.0
@@ -217,6 +227,7 @@ class Recorder:
         self.tracker = Tracker(_uptime())
         self.last_event = self.tracker.released
         self.listening = True
+        threading.Thread(target=self._watch, name="wsgr-recorder-frames", daemon=True).start()
         inputs.activate_pid(win.pid)
         self.clicks.front = True
 
@@ -249,7 +260,11 @@ class Recorder:
         if not steps:
             return None
         last_wait = LAST_WAIT_SECONDS if abandoned else max(LAST_WAIT_SECONDS, ended - self.tracker.released)
-        return Recording(name, complete_pages(steps, self.page, self.size), last_wait, self.size, self.page)
+        steps = complete_pages(steps, self.page, self.size)
+        if unread_formations(steps):  # 现在就说，别等执行到那里才停
+            note = "有一仗没认出你选的是哪个阵型。请重新录一次，等画面停稳了再点阵型"
+            self.note = f"{note}。{self.note}" if self.note else note
+        return Recording(name, steps, last_wait, self.size, self.page)
 
     def idle_seconds(self) -> float:
         """多久没有在游戏里点过了。"""
@@ -273,11 +288,13 @@ class Recorder:
             if self.clicks.switching(now):  # 游戏不一定会响应，录下来可能多出一下
                 self._say("切回游戏的那一下没有录。如果游戏对它有反应，请重新录一次")
                 return
+            since = self.tracker.released
             self.tracker.press(now, *self._recorded(x, y))
             self._reading = [thread for thread in self._reading if thread.is_alive()]
             if len(self._reading) < MAX_READING:  # 点得太快就不记了：那是在同一个画面上连点
                 self._reading.append(threading.Thread(
-                    target=self._read_page, args=(len(self.tracker.steps), self.win, x, y), daemon=True))
+                    target=self._read_page, args=(len(self.tracker.steps), self.win, since, now, x, y),
+                    daemon=True))
                 self._reading[-1].start()
         elif kind == kit.NSEventTypeScrollWheel:
             if now - self._scroll_checked >= SCROLL_CHECK_SECONDS:
@@ -293,19 +310,57 @@ class Recorder:
             self.last_event = now
             self.on_change()
 
-    def _read_page(self, number: int, win, x: float, y: float):
-        """趁画面还没变，截下点的这一刻，再慢慢认是哪个画面。"""
+    def _watch(self):
+        """录制时一直截图，只留最近几张：等你点了才截，截到的多半是点完之后的画面。"""
+        while self.listening:
+            began = _uptime()
+            try:
+                self._frames.append((began, capture(self.win)[0]))
+            except Exception as exc:
+                log.debug("录制时没截到图：%s", exc)
+            time.sleep(max(0.05, FRAME_SECONDS - (_uptime() - began)))
+
+    def _read_page(self, number: int, win, since: float, now: float, x: float, y: float):
+        """认出点下去的时候是哪个画面、点的是哪个按钮。since 是上一下松开的时刻，再往前截的不看：那时还是上一个画面。
+
+        先看点之前最后截的一张，再看点的时候截的：画面可能刚刚才出来，也可能点完马上就变了。哪一张上点中了按钮，就是哪一张。
+        """
         try:
-            img, scale = capture(win)
+            late = []
+            try:
+                late.append(capture(win)[0])
+            except Exception as exc:
+                log.debug("点的时候没截到图：%s", exc)
+            before = [img for began, img in tuple(self._frames) if since <= began <= now][:-3:-1]
+            steady = now - since >= QUICK_SECONDS  # 不然上一下可能刚要换画面，点之前截的不能说明点的时候是哪个画面
             with self._reader:
-                boxes, _ = read_screen(img)
-                scene = read_scene(boxes, float(img.shape[1]))
-                self._pages[number] = scene, (x - win.x) * scale, (y - win.y) * scale
-                if scene.page == "sortie_prepare" and self._shots is None:
+                seen, read = None, []
+                for i, img in enumerate([*before, *late]):
+                    if i == 1 and i < len(before) and read[0][1].page != "unknown":
+                        continue  # 更早的一张，只在最后一张截到换画面的动画时才看
+                    scale = img.shape[1] / win.width
+                    place = (x - win.x) * scale, (y - win.y) * scale
+                    scene = next((scene for other, scene in read if _same(img, other)), None) \
+                        or read_scene(read_screen(img)[0], float(img.shape[1]))
+                    read.append((img, scene))
+                    if scene.hit(*place):
+                        seen = scene, *place
+                        break
+                    if scene.page in (*PASSED, "ship"):  # 点哪里都会过去，后面截到的是点完之后的画面：
+                        return  # 刚好点在「前进」的位置上，也不是选了前进
+                    if (steady or i >= len(before)) and (seen is None or seen[0].page == "unknown"):
+                        seen = scene, *place
+                        if scene.page in LABELLED and not scene.buttons and i == 0:
+                            break
+            if seen is None:
+                return
+            self._pages[number] = seen
+            with self._saving:
+                if seen[0].page == "sortie_prepare" and self._shots is None:
                     self._shots = 0
-                elif scene.page == "unknown" and self._shots is not None and self._shots < MAX_SHOTS:
+                elif seen[0].page == "unknown" and self._shots is not None and self._shots < MAX_SHOTS:
                     self._shots += 1
-                    self.ctl.img = img
+                    self.ctl.img = read[0][0]
                     self.ctl.save("record-unknown")
         except Exception as exc:
             log.debug("录制时没认出这一步的画面：%s", exc)
